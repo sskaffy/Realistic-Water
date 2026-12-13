@@ -1,0 +1,46 @@
+#version 450
+
+#include "common.glsl"
+#include "omg.glsl"
+layout(local_size_x = 1024) in;
+layout(std430, binding = 1) readonly buffer MgType { uint mgType[]; };
+layout(std430, binding = 2) readonly buffer MgB { float mgB[]; };
+layout(std430, binding = 3) coherent buffer MgX { float mgX[]; };
+#include "omg_ops.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void halfSweep(int k, int n, int color) {
+    float c = float(1 << k);
+    for (int t = int(gl_LocalInvocationID.x); t < n; t += 1024) {
+        ivec3 C = omgCoord(k, t);
+        if (((C.x + C.y + C.z) & 1) != color) {
+            continue;
+        }
+        int i = omgIndex(k, C);
+        if (mgType[i] != OMG_WATER) {
+            continue;
+        }
+        float count;
+        float nsum;
+        omgStencil(k, C, count, nsum);
+        mgX[i] = count > 0.0 ? (mgB[i] / c + nsum) / count : 0.0;
+    }
+    memoryBarrierBuffer();
+    barrier();
+}
+
+void main() {
+    int k = pc.a.x;
+    int n = omgCells(k);
+    for (int t = int(gl_LocalInvocationID.x); t < n; t += 1024) {
+        mgX[omgIndex(k, omgCoord(k, t))] = 0.0;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (int s = 0; s < pc.a.y; s++) {
+        halfSweep(k, n, 0);
+        halfSweep(k, n, 1);
+        halfSweep(k, n, 1);
+        halfSweep(k, n, 0);
+    }
+}

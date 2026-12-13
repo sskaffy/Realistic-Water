@@ -19,6 +19,7 @@ final class SolidCache {
 	static final byte EMPTY = 0;
 	static final byte FULL = 1;
 	static final byte PARTIAL = 2;
+	static final byte FULL_CLEAR = 3;
 
 	final int res;
 	final boolean ignoreSand;
@@ -125,7 +126,7 @@ final class SolidCache {
 			return;
 		}
 		if (Block.isShapeFullBlock(shape)) {
-			s.kind[i] = FULL;
+			s.kind[i] = state.canOcclude() ? FULL : FULL_CLEAR;
 			return;
 		}
 		int r = this.res;
@@ -167,16 +168,16 @@ final class SolidCache {
 		return new AABB(lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
 	}
 
-	static void writeFull(int[] out, int cx, int cy, int cz, int nx, int ny, int r) {
+	static void writeFull(byte[] out, int cx, int cy, int cz, int nx, int ny, int r) {
 		for (int k = 0; k < r; k++) {
 			for (int j = 0; j < r; j++) {
 				int row = cx + nx * ((cy + j) + ny * (cz + k));
-				java.util.Arrays.fill(out, row, row + r, 1);
+				java.util.Arrays.fill(out, row, row + r, (byte) 1);
 			}
 		}
 	}
 
-	void writeBlock(ClientLevel level, int bx, int by, int bz, int[] out, int cx, int cy, int cz, int nx, int ny) {
+	void writeBlock(ClientLevel level, int bx, int by, int bz, byte[] out, int cx, int cy, int cz, int nx, int ny) {
 		Section s = this.section(level, bx >> 4, by >> 4, bz >> 4);
 		byte kind;
 		long[] bits = null;
@@ -197,11 +198,13 @@ final class SolidCache {
 						v = 0;
 					} else if (kind == FULL) {
 						v = 1;
+					} else if (kind == FULL_CLEAR) {
+						v = 2;
 					} else {
 						int bit = c + r * (j + r * k);
 						v = (int) ((bits[bit >> 6] >>> (bit & 63)) & 1L);
 					}
-					out[row + c] = v;
+					out[row + c] = (byte) v;
 				}
 			}
 		}

@@ -10,7 +10,17 @@ final class KelpSim {
 		boolean collide(double[] p, float radius);
 	}
 
-	record Body(double x0, double y0, double z0, double x1, double y1, double z1, double vx, double vy, double vz) {
+	record Body(double x0, double y0, double z0, double x1, double y1, double z1, double vx, double vy, double vz, double radius) {
+		Body(double x0, double y0, double z0, double x1, double y1, double z1, double vx, double vy, double vz) {
+			this(x0, y0, z0, x1, y1, z1, vx, vy, vz, 0.0);
+		}
+
+		double loX() { return Math.min(this.x0, this.x1) - this.radius; }
+		double loY() { return Math.min(this.y0, this.y1) - this.radius; }
+		double loZ() { return Math.min(this.z0, this.z1) - this.radius; }
+		double hiX() { return Math.max(this.x0, this.x1) + this.radius; }
+		double hiY() { return Math.max(this.y0, this.y1) + this.radius; }
+		double hiZ() { return Math.max(this.z0, this.z1) + this.radius; }
 	}
 
 	record Params(float buoyancy, float gravity, float waterDrag, float airDrag, float sway, float stiffness, boolean selfCollision) {
@@ -199,10 +209,14 @@ final class KelpSim {
 	private void collideBodies(KelpStrand s, List<Body> bodies, float dt) {
 		float r = RADIUS;
 		for (Body b : bodies) {
-			if (!s.overlaps(b.x0() - r, b.y0() - r, b.z0() - r, b.x1() + r, b.y1() + r, b.z1() + r)) {
+			if (!s.overlaps(b.loX() - r, b.loY() - r, b.loZ() - r, b.hiX() + r, b.hiY() + r, b.hiZ() + r)) {
 				continue;
 			}
 			float share = dt / TICK;
+			if (b.radius() > 0.0) {
+				this.collideCapsule(s, b, r, share);
+				continue;
+			}
 			for (int i = 1; i < s.count; i++) {
 				if (this.invMass(s, i) == 0.0F) {
 					continue;
@@ -231,6 +245,42 @@ final class KelpSim {
 				s.py[i] -= (float) (b.vy() * 0.6 * share);
 				s.pz[i] -= (float) (b.vz() * 0.6 * share);
 			}
+		}
+	}
+
+	private void collideCapsule(KelpStrand s, Body b, float r, float share) {
+		double abx = b.x1() - b.x0();
+		double aby = b.y1() - b.y0();
+		double abz = b.z1() - b.z0();
+		double len2 = Math.max(abx * abx + aby * aby + abz * abz, 1e-9);
+		double reach = b.radius() + r;
+		for (int i = 1; i < s.count; i++) {
+			if (this.invMass(s, i) == 0.0F) {
+				continue;
+			}
+			double wx = s.rootX + s.x[i];
+			double wy = s.rootY + s.y[i];
+			double wz = s.rootZ + s.z[i];
+			double t = Math.clamp(((wx - b.x0()) * abx + (wy - b.y0()) * aby + (wz - b.z0()) * abz) / len2, 0.0, 1.0);
+			double dx = wx - (b.x0() + abx * t);
+			double dy = wy - (b.y0() + aby * t);
+			double dz = wz - (b.z0() + abz * t);
+			double d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 >= reach * reach) {
+				continue;
+			}
+			double d = Math.sqrt(d2);
+			double push = reach - d;
+			if (d < 1e-6) {
+				dx = 1.0;
+				d = 1.0;
+			}
+			s.x[i] += (float) (dx / d * push);
+			s.y[i] += (float) (dy / d * push);
+			s.z[i] += (float) (dz / d * push);
+			s.px[i] -= (float) (b.vx() * 0.6 * share);
+			s.py[i] -= (float) (b.vy() * 0.6 * share);
+			s.pz[i] -= (float) (b.vz() * 0.6 * share);
 		}
 	}
 

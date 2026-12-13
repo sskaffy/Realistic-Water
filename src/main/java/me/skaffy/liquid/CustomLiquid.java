@@ -5,16 +5,23 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import org.jspecify.annotations.Nullable;
 
-public record CustomLiquid(int slot, String name, float[] values) {
+public record CustomLiquid(int slot, String name, float[] values, String block) {
 	public static final int MAX_SLOTS = 64;
 	public static final int MAX_NAME = 32;
+	public static final int MAX_BLOCK = 96;
 
 	public static final Codec<CustomLiquid> CODEC = RecordCodecBuilder.create(i -> i.group(
 		Codec.INT.fieldOf("slot").forGetter(CustomLiquid::slot),
 		Codec.STRING.fieldOf("name").forGetter(CustomLiquid::name),
-		Codec.unboundedMap(Codec.STRING, Codec.FLOAT).fieldOf("values").forGetter(CustomLiquid::valueMap)
+		Codec.unboundedMap(Codec.STRING, Codec.FLOAT).fieldOf("values").forGetter(CustomLiquid::valueMap),
+		Codec.STRING.optionalFieldOf("block", "").forGetter(CustomLiquid::block)
 	).apply(i, CustomLiquid::fromMap));
 
 	public CustomLiquid {
@@ -25,6 +32,44 @@ public record CustomLiquid(int slot, String name, float[] values) {
 			v[p.ordinal()] = p.clean(p.ordinal() < values.length ? values[p.ordinal()] : p.fallback);
 		}
 		values = v;
+		block = cleanBlock(block);
+	}
+
+	public CustomLiquid(int slot, String name, float[] values) {
+		this(slot, name, values, "");
+	}
+
+	public static String cleanBlock(String text) {
+		String t = text == null ? "" : text.strip().toLowerCase(java.util.Locale.ROOT).replace(' ', '_');
+		StringBuilder out = new StringBuilder();
+		for (int k = 0; k < t.length() && out.length() < MAX_BLOCK; k++) {
+			char c = t.charAt(k);
+			if (c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == ':' || c == '.' || c == '/' || c == '-') {
+				out.append(c);
+			}
+		}
+		return out.toString();
+	}
+
+	public static @Nullable Block findBlock(String text) {
+		String id = cleanBlock(text);
+		if (id.isEmpty()) {
+			return null;
+		}
+		Identifier key = Identifier.tryParse(id);
+		if (key == null) {
+			return null;
+		}
+		Block found = BuiltInRegistries.BLOCK.getOptional(key).orElse(null);
+		if (found == null || found == Blocks.AIR || found == Blocks.CAVE_AIR || found == Blocks.VOID_AIR
+			|| found instanceof me.skaffy.block.CustomGlassBlock) {
+			return null;
+		}
+		return found;
+	}
+
+	public @Nullable Block copiedBlock() {
+		return this.is(MaterialForm.GLASS) ? findBlock(this.block) : null;
 	}
 
 	public static CustomLiquid of(int slot, String name, LiquidType type) {
@@ -61,16 +106,19 @@ public record CustomLiquid(int slot, String name, float[] values) {
 		return out;
 	}
 
-	private static CustomLiquid fromMap(int slot, String name, Map<String, Float> saved) {
+	private static CustomLiquid fromMap(int slot, String name, Map<String, Float> saved, String block) {
 		Float type = saved.get(LiquidParam.TYPE.id);
 		float[] v = LiquidType.of(type != null ? type : 0.0F).defaults();
+		if (!saved.containsKey(LiquidParam.FORM.id)) {
+			v[LiquidParam.FORM.ordinal()] = MaterialForm.LIQUID.ordinal();
+		}
 		for (LiquidParam p : LiquidParam.ALL) {
 			Float f = saved.get(p.id);
 			if (f != null) {
 				v[p.ordinal()] = f;
 			}
 		}
-		return new CustomLiquid(slot, name, v);
+		return new CustomLiquid(slot, name, v, block);
 	}
 
 	public static void write(FriendlyByteBuf buf, CustomLiquid liquid) {
@@ -80,6 +128,7 @@ public record CustomLiquid(int slot, String name, float[] values) {
 		for (float v : liquid.values) {
 			buf.writeFloat(v);
 		}
+		buf.writeUtf(liquid.block, MAX_BLOCK);
 	}
 
 	public static CustomLiquid read(FriendlyByteBuf buf) {
@@ -90,7 +139,7 @@ public record CustomLiquid(int slot, String name, float[] values) {
 		for (int k = 0; k < n; k++) {
 			v[k] = buf.readFloat();
 		}
-		return new CustomLiquid(slot, name, v);
+		return new CustomLiquid(slot, name, v, buf.readUtf(MAX_BLOCK));
 	}
 
 	public float get(LiquidParam p) {
@@ -108,15 +157,19 @@ public record CustomLiquid(int slot, String name, float[] values) {
 	public CustomLiquid with(LiquidParam p, float value) {
 		float[] v = this.values.clone();
 		v[p.ordinal()] = value;
-		return new CustomLiquid(this.slot, this.name, v);
+		return new CustomLiquid(this.slot, this.name, v, this.block);
 	}
 
 	public CustomLiquid withName(String name) {
-		return new CustomLiquid(this.slot, name, this.values);
+		return new CustomLiquid(this.slot, name, this.values, this.block);
 	}
 
 	public CustomLiquid withSlot(int slot) {
-		return new CustomLiquid(slot, this.name, this.values);
+		return new CustomLiquid(slot, this.name, this.values, this.block);
+	}
+
+	public CustomLiquid withBlock(String block) {
+		return new CustomLiquid(this.slot, this.name, this.values, block);
 	}
 
 	public static final LiquidParam[] COLOUR_PARAMS = {
@@ -137,11 +190,27 @@ public record CustomLiquid(int slot, String name, float[] values) {
 		for (LiquidParam p : COLOUR_PARAMS) {
 			v[p.ordinal()] = this.values[p.ordinal()];
 		}
-		return new CustomLiquid(this.slot, this.name, v);
+		return new CustomLiquid(this.slot, this.name, v, this.block);
 	}
 
 	public LiquidType type() {
 		return LiquidType.of(this.get(LiquidParam.TYPE));
+	}
+
+	public MaterialForm form() {
+		return MaterialForm.of(this.get(LiquidParam.FORM));
+	}
+
+	public boolean is(MaterialForm form) {
+		return this.form() == form;
+	}
+
+	public CustomLiquid withForm(MaterialForm form) {
+		return form == this.form() ? this : this.withType(LiquidType.first(form));
+	}
+
+	public float glow() {
+		return this.get(LiquidParam.GLOW);
 	}
 
 	public int color() {
@@ -166,12 +235,13 @@ public record CustomLiquid(int slot, String name, float[] values) {
 
 	@Override
 	public boolean equals(Object o) {
-		return o instanceof CustomLiquid other && other.slot == this.slot && other.name.equals(this.name) && Arrays.equals(other.values, this.values);
+		return o instanceof CustomLiquid other && other.slot == this.slot && other.name.equals(this.name) && Arrays.equals(other.values, this.values)
+			&& other.block.equals(this.block);
 	}
 
 	@Override
 	public int hashCode() {
-		return 31 * (31 * this.slot + this.name.hashCode()) + Arrays.hashCode(this.values);
+		return 31 * (31 * (31 * this.slot + this.name.hashCode()) + Arrays.hashCode(this.values)) + this.block.hashCode();
 	}
 
 	@Override

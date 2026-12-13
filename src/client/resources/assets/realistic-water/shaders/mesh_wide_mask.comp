@@ -1,0 +1,35 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Src { uint src[]; };
+layout(std430, binding = 2) writeonly buffer Dst { uint dst[]; };
+layout(push_constant) uniform PC { ivec4 a; ivec4 b; } pc;
+
+void main() {
+    ivec3 n = pc.b.xyz;
+    int t = int(GID_U);
+    if (t >= n.x * n.y * n.z) {
+        return;
+    }
+    ivec3 b = ivec3(t % n.x, (t / n.x) % n.y, t / (n.x * n.y));
+    ivec3 e = ivec3(pc.a.x == 0 ? 1 : 0, pc.a.x == 1 ? 1 : 0, pc.a.x == 2 ? 1 : 0);
+    uint any = 0u;
+    for (int k = -pc.a.y; k <= pc.a.y && any == 0u; k++) {
+        ivec3 q = b + e * k;
+        if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, n))) {
+            any = src[q.x + n.x * (q.y + n.y * q.z)];
+        }
+    }
+    if (any == 0u && pc.a.z != 0 && G.flags.z != 0) {
+        float S = float(G.fine.w);
+        vec3 lo = (entMin(0) - 0.5) * S - float(pc.a.w);
+        vec3 hi = (entMax(0) + 0.5) * S + float(pc.a.w);
+        vec3 bmin = vec3(G.fineBoxMin.xyz + b * ivec3(8, 8, 4));
+        vec3 bmax = bmin + vec3(8.0, 8.0, 4.0);
+        if (all(lessThan(bmin, hi)) && all(greaterThan(bmax, lo))) {
+            any = 1u;
+        }
+    }
+    dst[t] = any;
+}

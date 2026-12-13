@@ -121,7 +121,21 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 public final class WaterWorld {
 	private static final WaterWorld INSTANCE = new WaterWorld();
 	static final int UBO_SLOT = 8192;
-	static final int UBO_SIZE = 4576;
+	static final int UBO_SIZE = 4672;
+	private static final int ULTRA_D = 4624;
+	private static final int ULTRA_E = 4640;
+	private static final int ULTRA_F = 4656;
+	private static final int ULTRA_A = 4576;
+	private static final int ULTRA_B = 4592;
+	private static final int ULTRA_C = 4608;
+	static final int CAUSTIC_SIZE = 2048;
+	static final int CAUSTIC_TEXELS = 8;
+	private @Nullable VkBuf causticMap;
+	private @Nullable VkBuf causticSmooth;
+	private boolean causticsWereOn;
+	private me.skaffy.client.vk.@Nullable ComputeProgram causticResolve;
+	private boolean causticsThisFrame;
+	private boolean cameraInUltra;
 	static final float LATENT_FREEZE = 79.8F;
 	static final float PARTICLES_PER_CELL = 8.0F;
 	static final float SAND_POISSON = 0.3F;
@@ -195,6 +209,7 @@ public final class WaterWorld {
 	private static final int BACKGROUND_PORTAL_REACH = 48;
 	private final Map<BlockPos, Material> sources = new LinkedHashMap<>();
 	private final Map<BlockPos, Integer> customSpringSlots = new HashMap<>();
+	private final java.util.Set<BlockPos> ultraSprings = new java.util.HashSet<>();
 	private final ArrayDeque<ChunkPos> chunkScanQueue = new ArrayDeque<>();
 	private final Echoes waterEchoes = new Echoes();
 	private final Map<Integer, Echoes> customEchoes = new HashMap<>();
@@ -262,6 +277,8 @@ public final class WaterWorld {
 	private float smoothedFrameMs;
 	private boolean localPlayerFirst;
 	private int builtResolution = WaterSettings.resolution;
+	private int builtUltraResolution = WaterSettings.ultraResolution;
+	private int builtUltraPerSide = WaterSettings.ultraParticlesPerSide;
 	private int builtSandResolution = WaterSettings.sandResolution;
 	private int builtLavaResolution = WaterSettings.lavaResolution;
 	private int builtSlimeResolution = WaterSettings.slimeResolution;
@@ -337,18 +354,25 @@ public final class WaterWorld {
 	}
 
 	private static int amountOf(BlockState state, Material material, int slot) {
-		if (material == Material.CUSTOM) {
+		if (material.isCustom()) {
 			return CustomLiquidBlock.slot(state) == slot ? CustomLiquidBlock.eighths(state) : 0;
 		}
 		return amountOf(state, material);
 	}
 
 	private Echoes echoes(Material material, int slot) {
-		return material == Material.CUSTOM ? this.customEchoes.computeIfAbsent(slot, k -> new Echoes()) : this.echoes(material);
+		return material.isCustom() ? this.customEchoes.computeIfAbsent(slot, k -> new Echoes()) : this.echoes(material);
+	}
+
+	static int resolutionFor(Material material, int slot, boolean ultra) {
+		return ultra && material == Material.WATER ? Math.max(1, WaterSettings.ultraResolution) : resolutionFor(material, slot);
 	}
 
 	static int resolutionFor(Material material, int slot) {
-		if (material == Material.CUSTOM) {
+		if (material == Material.CUSTOM_GAS) {
+			return resolutionFor(Material.STEAM);
+		}
+		if (material.isCustom()) {
 			CustomLiquid liquid = CustomLiquids.client(slot);
 			return liquid != null ? liquid.resolution() : Math.max(1, WaterSettings.resolution);
 		}
@@ -356,8 +380,11 @@ public final class WaterWorld {
 	}
 
 	private static Material soundMaterial(WaterRegion r) {
+		if (r.material == Material.CUSTOM_POWDER) {
+			return Material.SAND;
+		}
 		CustomLiquid liquid = r.custom();
-		if (liquid == null) {
+		if (liquid == null || r.material != Material.CUSTOM) {
 			return r.material;
 		}
 		return liquid.choice(LiquidParam.LOOK) == CustomLiquid.LOOK_MOLTEN ? Material.LAVA : liquid.viscous() ? Material.SLIME : Material.WATER;
@@ -366,7 +393,7 @@ public final class WaterWorld {
 	private static @Nullable Material springMaterial(
 BlockState state) {
 		if (CustomLiquidBlock.isInfinite(state)) {
-			return Material.CUSTOM;
+			return Material.custom(CustomLiquidBlock.slot(state));
 		}
 		if (!RealisticWaterBlock.isInfinite(state)) {
 			return null;
@@ -486,9 +513,15 @@ BlockState state) {
 	}
 
 	private @Nullable WaterRegion regionNear(BlockPos pos, int margin, Material material, int slot) {
-		int liquidSlot = material == Material.CUSTOM ? slot : -1;
+		return this.regionNear(pos, margin, material, slot, false);
+	}
+
+	private @Nullable WaterRegion regionNear(BlockPos pos, int margin, Material material, int slot, boolean ultra) {
+		int liquidSlot = material.isCustom() ? slot : -1;
+		boolean wantUltra = ultra && material == Material.WATER;
 		for (WaterRegion r : this.regions) {
-			if (r.ocean == null && r.material == material && r.liquidSlot == liquidSlot && r.res == resolutionFor(material, slot) && r.claims(pos, margin)) {
+			if (r.ocean == null && r.material == material && r.liquidSlot == liquidSlot && r.ultra == wantUltra
+				&& r.res == resolutionFor(material, slot, wantUltra) && r.claims(pos, margin)) {
 				return r;
 			}
 		}
@@ -500,9 +533,13 @@ BlockState state) {
 	}
 
 	private WaterRegion regionFor(BlockPos pos, Material material, int slot) {
-		WaterRegion r = this.regionNear(pos, JOIN_DISTANCE, material, slot);
+		return this.regionFor(pos, material, slot, false);
+	}
+
+	private WaterRegion regionFor(BlockPos pos, Material material, int slot, boolean ultra) {
+		WaterRegion r = this.regionNear(pos, JOIN_DISTANCE, material, slot, ultra);
 		if (r == null) {
-			r = new WaterRegion(this.nextRegionId++, resolutionFor(material, slot), material, slot);
+			r = new WaterRegion(this.nextRegionId++, resolutionFor(material, slot, ultra), material, slot, ultra);
 			this.regions.add(r);
 		}
 		return r;
@@ -528,6 +565,23 @@ BlockState state) {
 		this.addMaterial(pos, y0, y1, Material.WATER);
 	}
 
+	private void addWater(BlockPos pos, double y0, double y1, boolean ultra) {
+		this.addWaterHeat(pos, y0, y1, 0.0F, ultra);
+	}
+
+	private void addWaterHeat(BlockPos pos, double y0, double y1, float heat, boolean ultra) {
+		if (!ultra) {
+			this.addMaterial(pos, y0, y1, Material.WATER, heat);
+			return;
+		}
+		if (y1 <= y0 || !this.vulkanReady()) {
+			return;
+		}
+		WaterRegion r = this.regionFor(pos, Material.WATER, -1, true);
+		r.addEmitter(new WaterRegion.Emitter(pos.getX(), pos.getY() + y0, pos.getZ(), pos.getX() + 1, pos.getY() + y1, pos.getZ() + 1, 0, 0, 0, heat));
+		r.owned.add(pos.asLong());
+	}
+
 	public void addSand(BlockPos pos, double y0, double y1) {
 		this.addMaterial(pos, y0, y1, Material.SAND);
 	}
@@ -544,14 +598,79 @@ BlockState state) {
 		if (y1 <= y0 || !this.vulkanReady()) {
 			return;
 		}
-		WaterRegion r = this.regionFor(pos, Material.CUSTOM, slot);
+		Material material = Material.custom(slot);
+		if (material == Material.CUSTOM_GAS) {
+			this.addCustomGas(slot, pos.getX() + 0.5, pos.getY() + y0, pos.getZ() + 0.5, (float) (y1 - y0));
+			if (isHost()) {
+				LongArrayList positions = new LongArrayList();
+				ByteArrayList amounts = new ByteArrayList();
+				ClientLevel level = Minecraft.getInstance().level;
+				if (level != null) {
+					this.queueClear(level, pos.asLong(), Material.CUSTOM_GAS, slot, positions, amounts);
+					this.send(Material.CUSTOM_GAS, slot, positions, amounts);
+				}
+			}
+			return;
+		}
+		WaterRegion r = this.regionFor(pos, material, slot);
 		r.addEmitter(new WaterRegion.Emitter(pos.getX(), pos.getY() + y0, pos.getZ(), pos.getX() + 1, pos.getY() + y1, pos.getZ() + 1, 0, 0, 0, 0.0F));
 		r.owned.add(pos.asLong());
 	}
 
+	public void addCustomGas(int slot, double x, double y, double z, float blocks) {
+		CustomLiquid gas = CustomLiquids.client(slot);
+		if (gas == null || !gas.is(me.skaffy.liquid.MaterialForm.GAS) || blocks <= 0.0F || !this.vulkanReady()) {
+			return;
+		}
+		double side = Math.cbrt(blocks);
+		double h = side * 0.5;
+		WaterRegion r = this.regionFor(BlockPos.containing(x, y, z), Material.CUSTOM_GAS, slot);
+		float step = (float) Mth.clamp(CUSTOM_GAS_STEP * gas.get(LiquidParam.PUFF_SIZE), 0.02, 0.95);
+		r.addEmitter(new WaterRegion.Emitter(x - h, y, z - h, x + h, y + side, z + h, 0.0F, 0.0F, 0.0F, step));
+		r.wake(this.frameCounter);
+	}
+
+	private static final double CUSTOM_GAS_STEP = 0.12;
+	private static final double GAS_TOUCH_RANGE = 48.0;
+
+	private void gasTouch(Minecraft mc, ClientLevel level) {
+		if (mc.player == null || mc.isPaused() || level.getGameTime() % me.skaffy.liquid.CustomEffects.INTERVAL != 0L
+			|| !ClientPlayNetworking.canSend(me.skaffy.net.GasTouchPayload.TYPE)) {
+			return;
+		}
+		boolean host = isHost();
+		for (WaterRegion r : this.regions) {
+			int[] b = r.material == Material.CUSTOM_GAS && r.background == null ? r.particleBox() : null;
+			if (b == null) {
+				continue;
+			}
+			CustomLiquid gas = r.custom();
+			if (gas == null || gas.get(LiquidParam.DAMAGE) <= 0.0F && gas.choice(LiquidParam.EFFECT) == 0 && !gas.on(LiquidParam.BURNS)) {
+				continue;
+			}
+			double res = r.res;
+			net.minecraft.world.phys.AABB cloud = new net.minecraft.world.phys.AABB(b[0] / res, b[1] / res, b[2] / res, (b[3] + 1) / res, (b[4] + 1) / res,
+				(b[5] + 1) / res);
+			boolean self = !mc.player.isSpectator() && mc.player.getBoundingBox().intersects(cloud);
+			it.unimi.dsi.fastutil.ints.IntArrayList mobs = new it.unimi.dsi.fastutil.ints.IntArrayList();
+			if (host) {
+				for (net.minecraft.world.entity.Entity e : level.getEntities((net.minecraft.world.entity.Entity) null, cloud,
+					e -> e instanceof net.minecraft.world.entity.LivingEntity && e != mc.player && e.distanceToSqr(mc.player) < GAS_TOUCH_RANGE * GAS_TOUCH_RANGE)) {
+					if (mobs.size() >= me.skaffy.net.GasTouchPayload.MAX_ENTITIES) {
+						break;
+					}
+					mobs.add(e.getId());
+				}
+			}
+			if (self || !mobs.isEmpty()) {
+				ClientPlayNetworking.send(new me.skaffy.net.GasTouchPayload(r.liquidSlot, self, mobs.toIntArray()));
+			}
+		}
+	}
+
 	private void removeCustom(BlockPos pos, double y0, double y1, int slot) {
 		for (WaterRegion r : this.regions) {
-			if (r.material == Material.CUSTOM && r.liquidSlot == slot && (r.windowContains(pos, 1) || r.claims(pos, 1))) {
+			if (r.material.isCustom() && r.liquidSlot == slot && (r.windowContains(pos, 1) || r.claims(pos, 1))) {
 				r.removals.add(new WaterRegion.Removal(pos.getX(), pos.getY() + y0, pos.getZ(), pos.getX() + 1, pos.getY() + y1, pos.getZ() + 1));
 				if (y0 <= 0.0) {
 					r.owned.remove(pos.asLong());
@@ -562,7 +681,7 @@ BlockState state) {
 
 	private boolean ownedCustom(long key, int slot) {
 		for (WaterRegion r : this.regions) {
-			if (r.material == Material.CUSTOM && r.liquidSlot == slot && r.owned.contains(key)) {
+			if (r.material.isCustom() && r.liquidSlot == slot && r.owned.contains(key)) {
 				return true;
 			}
 		}
@@ -658,6 +777,10 @@ double x, double y, double z, float eighths) {
 
 	private void addIce(BlockPos pos, double y0, double y1) {
 		this.addMaterial(pos, y0, y1, Material.WATER, -LATENT_FREEZE - 6.0F);
+	}
+
+	private void addIce(BlockPos pos, double y0, double y1, boolean ultra) {
+		this.addWaterHeat(pos, y0, y1, -LATENT_FREEZE - 6.0F, ultra);
 	}
 
 	private void addMaterial(BlockPos pos, double y0, double y1, Material material, float heat) {
@@ -795,15 +918,70 @@ double x, double y, double z, float eighths) {
 	}
 
 	private void addSource(BlockPos pos, Material material, int slot) {
+		this.addSource(pos, material, slot, false);
+	}
+
+	private void addSource(BlockPos pos, Material material, int slot, boolean ultra) {
 		BlockPos p = pos.immutable();
+		if (material == Material.CUSTOM_GAS || material == Material.CUSTOM_POWDER) {
+			this.gasVents.put(p.asLong(), slot);
+			return;
+		}
 		if (this.sources.containsKey(p) || !this.vulkanReady()) {
 			return;
 		}
 		this.sources.put(p, material);
-		if (material == Material.CUSTOM) {
+		if (material.isCustom()) {
 			this.customSpringSlots.put(p, slot);
 		}
-		this.regionFor(p, material, slot).claimBlock(p);
+		boolean ultraSpring = ultra && material == Material.WATER;
+		if (ultraSpring) {
+			this.ultraSprings.add(p);
+		} else {
+			this.ultraSprings.remove(p);
+		}
+		this.regionFor(p, material, slot, ultraSpring).claimBlock(p);
+	}
+
+	private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap gasVents = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap();
+	private static final int GAS_VENT_TICKS = 4;
+	private static final int POWDER_SPRING_TICKS = 10;
+	private static final double POWDER_SPRING_LAYER = 0.25;
+	private static final double GAS_VENT_RANGE = 128.0;
+
+	private void puffGasVents(ClientLevel level, Vec3 cam) {
+		if (this.gasVents.isEmpty() || !this.vulkanReady()) {
+			return;
+		}
+		long time = level.getGameTime();
+		boolean gasTick = time % GAS_VENT_TICKS == 0L;
+		boolean powderTick = time % POWDER_SPRING_TICKS == 0L && !this.paused;
+		if (!gasTick && !powderTick) {
+			return;
+		}
+		for (it.unimi.dsi.fastutil.longs.Long2IntMap.Entry e : this.gasVents.long2IntEntrySet()) {
+			long key = e.getLongKey();
+			int slot = e.getIntValue();
+			double x = BlockPos.getX(key) + 0.5;
+			double y = BlockPos.getY(key);
+			double z = BlockPos.getZ(key) + 0.5;
+			if (cam.distanceToSqr(x, y, z) > GAS_VENT_RANGE * GAS_VENT_RANGE) {
+				continue;
+			}
+			CustomLiquid liquid = CustomLiquids.client(slot);
+			if (liquid == null) {
+				continue;
+			}
+			if (gasTick && liquid.is(me.skaffy.liquid.MaterialForm.GAS)) {
+				this.addCustomGas(slot, x, y + 0.1, z, liquid.get(LiquidParam.GAS_AMOUNT) * GAS_VENT_TICKS / 20.0F);
+			} else if (powderTick && liquid.is(me.skaffy.liquid.MaterialForm.POWDER)) {
+				BlockPos pos = BlockPos.of(key);
+				WaterRegion r = this.regionFor(pos, Material.CUSTOM_POWDER, slot);
+				r.addEmitter(new WaterRegion.Emitter(pos.getX() + 0.1, pos.getY() + 1.0 - POWDER_SPRING_LAYER, pos.getZ() + 0.1, pos.getX() + 0.9,
+					pos.getY() + 1.0, pos.getZ() + 0.9, 0.0F, -0.5F * r.res, 0.0F, 0.0F));
+				r.wake(this.frameCounter);
+			}
+		}
 	}
 
 	private void feedFromVanilla(ClientLevel level, BlockPos pos, BlockState state) {
@@ -856,7 +1034,7 @@ double x, double y, double z, float eighths) {
 	}
 
 	private static boolean isLiquid(Material m) {
-		return m == Material.WATER || m == Material.LAVA || m == Material.SLIME || m == Material.CUSTOM;
+		return m == Material.WATER || m == Material.LAVA || m == Material.SLIME || m.isCustom();
 	}
 
 	public void removeAllLiquids(int radiusChunks, boolean customOnly) {
@@ -864,14 +1042,15 @@ double x, double y, double z, float eighths) {
 			ClientPlayNetworking.send(new RemoveAllWaterPayload(radiusChunks, customOnly ? me.skaffy.net.SyncMaterial.CUSTOM : me.skaffy.net.SyncMaterial.ALL_LIQUIDS));
 		}
 		for (WaterRegion r : List.copyOf(this.regions)) {
-			if (r.ocean == null && (customOnly ? r.material == Material.CUSTOM : isLiquid(r.material))) {
+			if (r.ocean == null && (customOnly ? r.material.isCustom() : isLiquid(r.material))) {
 				this.regions.remove(r);
 				r.close();
 			}
 		}
 		this.customEchoes.clear();
 		this.customSpringSlots.clear();
-		this.sources.entrySet().removeIf(e -> customOnly ? e.getValue() == Material.CUSTOM : isLiquid(e.getValue()));
+		this.gasVents.clear();
+		this.sources.entrySet().removeIf(e -> customOnly ? e.getValue().isCustom() : isLiquid(e.getValue()));
 		if (!customOnly) {
 			this.waterEchoes.clear();
 			this.lavaEchoes.clear();
@@ -919,6 +1098,69 @@ double x, double y, double z, float eighths) {
 		this.sources.entrySet().removeIf(e -> e.getValue().isFireGas());
 	}
 
+	private boolean isEcho(long key) {
+		for (Echoes e : new Echoes[]{this.waterEchoes, this.sandEchoes, this.lavaEchoes, this.slimeEchoes, this.leafEchoes, this.gravelEchoes}) {
+			if (e.expected.containsKey(key)) {
+				return true;
+			}
+		}
+		for (Echoes e : this.customEchoes.values()) {
+			if (e.expected.containsKey(key)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public List<String> memoryReport() {
+		List<String> out = new ArrayList<>();
+		for (WaterRegion r : this.regions) {
+			out.add(r.memoryReport());
+		}
+		if (out.isEmpty()) {
+			out.add("No water areas are simulated right now.");
+		}
+		out.add(Vk.tryDevice() != null ? Vk.describeHeaps() : "No Vulkan device");
+		return out;
+	}
+
+	private int outOfMemoryFrames;
+
+	public boolean memoryStarved() {
+		if (this.reallyOutOfMemory()) {
+			return true;
+		}
+		for (WaterRegion r : this.regions) {
+			if (r.sparse != null && !r.sparse.ready()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public boolean reallyOutOfMemory() {
+		if (this.outOfMemoryFrames > 0) {
+			return true;
+		}
+		for (WaterRegion r : this.regions) {
+			if (r.waitingForMemory()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public boolean scanning() {
+		return !this.chunkScanQueue.isEmpty();
+	}
+
+	public void rebuildFromBlocks(ClientLevel level) {
+		this.sources.clear();
+		this.customSpringSlots.clear();
+		this.ultraSprings.clear();
+		this.reload(level);
+	}
+
 	public void reload(ClientLevel level) {
 		this.closeRegions();
 		this.chunkScanQueue.clear();
@@ -944,6 +1186,7 @@ double x, double y, double z, float eighths) {
 		this.gravelEchoes.clear();
 		this.pendingFills.clear();
 		this.customEchoes.clear();
+		this.gasVents.clear();
 		this.latestFills.clear();
 		this.recentMixes.clear();
 		this.sounds.clear();
@@ -957,9 +1200,16 @@ double x, double y, double z, float eighths) {
 			me.skaffy.client.jelly.JellyWorld.onBlockChanged(level, pos, newState);
 			me.skaffy.client.ice.IceWorld.onBlockChanged(level, pos, oldState, newState);
 			me.skaffy.client.snow.SnowCover.get().onBlockChanged(level, pos);
+			me.skaffy.client.glass.GlassShatter.onBlockChanged(level, pos, oldState, newState);
 		}
-		if (oldState == newState || !this.ownsEvent(level)) {
+		if (oldState == newState || !this.ownsEvent(level) || WaterReplay.get().holdingWater()) {
 			return;
+		}
+		if (this.failed) {
+			return;
+		}
+		if (WaterReplay.get().isRecording()) {
+			WaterReplay.get().blockChanged(level, pos, oldState, newState, this.isEcho(pos.asLong()));
 		}
 		if (OceanMode.active() && !sameRestView(oldState, newState)) {
 			this.oceanSurfaces.blockChanged(pos);
@@ -967,12 +1217,15 @@ double x, double y, double z, float eighths) {
 		Material oldSpring = springMaterial(oldState);
 		Material newSpring = springMaterial(newState);
 		long key = pos.asLong();
-		if (oldSpring != null && (newSpring != oldSpring || CustomLiquidBlock.slot(oldState) != CustomLiquidBlock.slot(newState))) {
+		if (oldSpring != null && (newSpring != oldSpring || CustomLiquidBlock.slot(oldState) != CustomLiquidBlock.slot(newState)
+			|| RealisticWaterBlock.isUltra(oldState) != RealisticWaterBlock.isUltra(newState))) {
 			this.sources.remove(pos);
 			this.customSpringSlots.remove(pos);
+			this.ultraSprings.remove(pos);
+			this.gasVents.remove(pos.asLong());
 		}
 		if (newSpring != null) {
-			this.addSource(pos, newSpring, CustomLiquidBlock.slot(newState));
+			this.addSource(pos, newSpring, CustomLiquidBlock.slot(newState), RealisticWaterBlock.isUltra(newState));
 		}
 		boolean pistonTook = newState.is(Blocks.MOVING_PISTON);
 		int waterBefore = waterAmount(oldState);
@@ -980,9 +1233,9 @@ double x, double y, double z, float eighths) {
 		if (waterBefore != waterAfter) {
 			if (this.waterEchoes.consume(key, waterAfter)) {
 			} else if (waterAfter > waterBefore && RealisticWaterBlock.isFrozen(newState)) {
-				this.addIce(pos.immutable(), waterBefore / 8.0, waterAfter >= 8 ? 1.0 : waterAfter / 8.0);
+				this.addIce(pos.immutable(), waterBefore / 8.0, waterAfter >= 8 ? 1.0 : waterAfter / 8.0, RealisticWaterBlock.isUltra(newState));
 			} else if (waterAfter > waterBefore) {
-				this.addWater(pos.immutable(), waterBefore / 8.0, waterAfter >= 8 ? 1.0 : waterAfter / 8.0);
+				this.addWater(pos.immutable(), waterBefore / 8.0, waterAfter >= 8 ? 1.0 : waterAfter / 8.0, RealisticWaterBlock.isUltra(newState));
 			} else if (!pistonTook) {
 				this.removeMaterial(pos.immutable(), waterAfter / 8.0, 1.0, Material.WATER);
 			}
@@ -1114,7 +1367,10 @@ double x, double y, double z, float eighths) {
 			for (Material m : Material.values()) {
 				this.solids(m);
 			}
-			for (SolidCache cache : this.solidCaches.values()) {
+			for (WaterRegion r : this.regions) {
+				this.solids(r.material, r.res);
+			}
+			for (SolidCache cache : List.copyOf(this.solidCaches.values())) {
 				if (cache.update(level, pos)) {
 					for (WaterRegion r : this.regions) {
 						if (this.solids(r.material, r.res) == cache) {
@@ -1231,15 +1487,16 @@ double x, double y, double z, float eighths) {
 				pos.set((chunkPos.x() << 4) + (i & 15), baseY + ((i >> 4) & 15), (chunkPos.z() << 4) + (i >> 8));
 				Material spring = springMaterial(state);
 				if (spring != null) {
-					this.addSource(pos, spring, CustomLiquidBlock.slot(state));
+					this.addSource(pos, spring, CustomLiquidBlock.slot(state), RealisticWaterBlock.isUltra(state));
 					continue;
 				}
 				long key = pos.asLong();
 				if (water > 0 && !this.owned(key, Material.WATER)) {
+					boolean ultra = RealisticWaterBlock.isUltra(state);
 					if (RealisticWaterBlock.isFrozen(state)) {
-						this.addIce(pos.immutable(), 0.0, water >= 8 ? 1.0 : water / 8.0);
+						this.addIce(pos.immutable(), 0.0, water >= 8 ? 1.0 : water / 8.0, ultra);
 					} else {
-						this.addWater(pos.immutable(), 0.0, water >= 8 ? 1.0 : water / 8.0);
+						this.addWater(pos.immutable(), 0.0, water >= 8 ? 1.0 : water / 8.0, ultra);
 					}
 				}
 				if (lava > 0 && !this.owned(key, Material.LAVA)) {
@@ -1273,17 +1530,30 @@ double x, double y, double z, float eighths) {
 	}
 
 	public void tick(Minecraft mc) {
+		long t0 = System.nanoTime();
+		try {
+			this.tickTimed(mc);
+		} finally {
+			LiveProfile.tick(System.nanoTime() - t0);
+		}
+	}
+
+	private void tickTimed(Minecraft mc) {
 		ClientLevel level = mc.level;
 		this.followLevel(level);
-		if (level == null) {
+		if (level == null || WaterReplay.get().holdingWater()) {
 			return;
 		}
 		if (WaterSettings.resolution != this.builtResolution
+			|| WaterSettings.ultraResolution != this.builtUltraResolution
+			|| WaterSettings.ultraParticlesPerSide != this.builtUltraPerSide
 			|| WaterSettings.sandResolution != this.builtSandResolution
 			|| WaterSettings.lavaResolution != this.builtLavaResolution
 			|| WaterSettings.slimeResolution != this.builtSlimeResolution
 			|| WaterSettings.leafResolution != this.builtLeafResolution) {
 			this.builtResolution = WaterSettings.resolution;
+			this.builtUltraResolution = WaterSettings.ultraResolution;
+			this.builtUltraPerSide = WaterSettings.ultraParticlesPerSide;
 			this.builtSandResolution = WaterSettings.sandResolution;
 			this.builtLavaResolution = WaterSettings.lavaResolution;
 			this.builtSlimeResolution = WaterSettings.slimeResolution;
@@ -1292,13 +1562,38 @@ double x, double y, double z, float eighths) {
 		}
 		if (CustomLiquids.clientVersion() != this.builtLiquidVersion) {
 			this.builtLiquidVersion = CustomLiquids.clientVersion();
+			boolean changed = false;
 			for (WaterRegion r : this.regions) {
-				if (r.material == Material.CUSTOM && r.res != resolutionFor(Material.CUSTOM, r.liquidSlot)) {
-					this.reload(level);
+				if (r.material.isCustom() && (r.material != Material.custom(r.liquidSlot) || r.res != resolutionFor(r.material, r.liquidSlot))) {
+					changed = true;
 					break;
 				}
 			}
+			if (!changed) {
+				for (it.unimi.dsi.fastutil.ints.IntIterator it = this.gasVents.values().iterator(); it.hasNext(); ) {
+					Material m = Material.custom(it.nextInt());
+					if (m != Material.CUSTOM_GAS && m != Material.CUSTOM_POWDER) {
+						changed = true;
+						break;
+					}
+				}
+			}
+			if (!changed) {
+				for (int slot : this.customSpringSlots.values()) {
+					if (Material.custom(slot) != Material.CUSTOM) {
+						changed = true;
+						break;
+					}
+				}
+			}
+			if (changed) {
+				this.reload(level);
+			}
 		}
+		if (!mc.isPaused()) {
+			this.puffGasVents(level, mc.gameRenderer.gameRenderState().levelRenderState.cameraRenderState.pos);
+		}
+		this.gasTouch(mc, level);
 		for (int i = 0; i < 4 && !this.chunkScanQueue.isEmpty(); i++) {
 			this.scanChunk(level, this.chunkScanQueue.poll());
 		}
@@ -1535,7 +1830,7 @@ double x, double y, double z, float eighths) {
 						&& f.iceShare(i) >= (wasFrozen ? FROZEN_KEEP_SHARE : FROZEN_SHARE);
 					if (target != current || frozen != wasFrozen && target > 0) {
 						positions.add(key);
-						amounts.add((byte) (target | (frozen ? WaterSyncPayload.FROZEN_BIT : 0)));
+						amounts.add((byte) (target | (frozen ? WaterSyncPayload.FROZEN_BIT : 0) | (r.ultra ? WaterSyncPayload.ULTRA_BIT : 0)));
 						echoes.expect(key, target, this.frameCounter);
 					}
 					if (target > 0) {
@@ -1825,7 +2120,7 @@ double x, double y, double z, float eighths) {
 	}
 
 	private void queueClear(ClientLevel level, long key, Material material, int slot, LongArrayList positions, ByteArrayList amounts) {
-		if (material != Material.CUSTOM) {
+		if (!material.isCustom()) {
 			this.queueClear(level, key, material, positions, amounts);
 			return;
 		}
@@ -1838,7 +2133,7 @@ double x, double y, double z, float eighths) {
 	}
 
 	private void send(Material material, int slot, LongArrayList positions, ByteArrayList amounts) {
-		if (material != Material.CUSTOM) {
+		if (!material.isCustom()) {
 			this.send(material, positions, amounts);
 			return;
 		}
@@ -1984,8 +2279,36 @@ double x, double y, double z, float eighths) {
 	}
 
 	public void renderFrame(@Nullable FrameTarget target) {
+		long t0 = System.nanoTime();
+		try {
+			this.renderFrameTimed(target);
+		} finally {
+			LiveProfile.frame(System.nanoTime() - t0);
+		}
+	}
+
+	private long lastFastLog;
+
+	List<String> profileAreas() {
+		List<String> out = new ArrayList<>();
+		for (WaterRegion r : this.regions) {
+			if (r.hasGrid() && out.size() < 6) {
+				out.add(r.describeGrid());
+			}
+		}
+		if (out.isEmpty()) {
+			out.add("(no water areas)");
+		}
+		return out;
+	}
+
+	private void renderFrameTimed(@Nullable FrameTarget target) {
 		Minecraft mc = Minecraft.getInstance();
 		this.followLevel(mc.level);
+		if (WaterReplay.get().holdingWater()) {
+			this.lastFrameNanos = 0L;
+			return;
+		}
 		if (this.regions.isEmpty() && this.background.isEmpty() && !OceanMode.active() && !RealisticGrass.get().wanted()
 			&& !me.skaffy.client.trees.RealisticTrees.get().wanted() && !me.skaffy.client.jelly.JellyWorld.wanted()
 			&& !me.skaffy.client.ice.IceWorld.wanted() && !me.skaffy.client.heat.HotBlocks.wanted() || this.failed || mc.level == null
@@ -1998,8 +2321,18 @@ double x, double y, double z, float eighths) {
 		}
 		try {
 			this.renderFrameUnsafe(mc, mc.level, target);
+			this.outOfMemoryFrames = 0;
+		} catch (me.skaffy.client.vk.VkOutOfMemory e) {
+			Vk.endRecording();
+			me.skaffy.client.vk.GpuTimer.abort();
+			me.skaffy.client.vk.SplitSubmit.abandon();
+			if (this.outOfMemoryFrames++ == 0) {
+				RealisticWater.LOGGER.warn("Realistic Water: a frame ran out of GPU memory and was skipped ({}); retrying", e.getMessage());
+			}
+			Vk.logHeaps("frame out of memory");
 		} catch (RuntimeException e) {
 			Vk.endRecording();
+			me.skaffy.client.vk.SplitSubmit.abandon();
 			this.failed = true;
 			RealisticWater.LOGGER.error("Realistic Water frame failed; disabling the simulation", e);
 			if (mc.player != null) {
@@ -2214,7 +2547,8 @@ double x, double y, double z, float eighths) {
 		}
 		for (Map.Entry<BlockPos, Material> e : (r.background != null ? r.background.sources : this.sources).entrySet()) {
 			if (e.getValue() != r.material
-				|| r.material == Material.CUSTOM && this.customSpringSlots.getOrDefault(e.getKey(), -1) != r.liquidSlot) {
+				|| r.material == Material.CUSTOM && this.customSpringSlots.getOrDefault(e.getKey(), -1) != r.liquidSlot
+				|| r.material == Material.WATER && r.background == null && this.ultraSprings.contains(e.getKey()) != r.ultra) {
 				continue;
 			}
 			BlockPos p = e.getKey();
@@ -2226,6 +2560,29 @@ double x, double y, double z, float eighths) {
 	}
 
 	private void renderFrameUnsafe(Minecraft mc, ClientLevel level, @Nullable FrameTarget target) {
+		Vk.vramOnly = WaterReplay.get().driving() && WaterSettings.replayFastMemory;
+		if (WaterReplay.get().driving()) {
+			Vk.flushDeferredNow();
+			me.skaffy.client.vk.SparseBuf.Batch batch = new me.skaffy.client.vk.SparseBuf.Batch();
+			try {
+				for (WaterRegion r : this.regions) {
+					if (r.sparse != null) {
+						r.sparse.update(batch);
+					}
+				}
+			} finally {
+				batch.submit();
+			}
+			StringBuilder areas = new StringBuilder();
+			boolean anySparse = false;
+			for (WaterRegion r : this.regions) {
+				if (r.hasGrid()) {
+					areas.append(areas.isEmpty() ? "areas: " : "; ").append(r.sparse != null ? "[sparse] " : "").append(r.describeGrid());
+					anySparse |= r.sparse != null;
+				}
+			}
+			me.skaffy.client.vk.SplitSubmit.pinpoint(anySparse, areas.toString());
+		}
 		long now = System.nanoTime();
 		Float clipDt = ClipRecorder.get().fixedDt();
 		float frameDt = clipDt != null ? clipDt
@@ -2309,21 +2666,31 @@ double x, double y, double z, float eighths) {
 
 		int steps = 0;
 		float stepDt = frameDt;
-		if (!this.paused && !mc.isPaused()) {
+		if (!this.paused && !mc.isPaused() && !WaterReplay.get().waitingForMemory()) {
 			float speed = fastest + WaterSettings.gravity * (WaterSettings.simulationStyle == 2 ? STYLE2_GRAVITY : 1.0F) * 0.15F;
 			int res = Math.max(1, WaterSettings.resolution);
 			for (WaterRegion r : active) {
-				if (r.material == Material.CUSTOM) {
+				if (r.material == Material.CUSTOM || r.ultra) {
 					res = Math.max(res, r.res);
 				}
 			}
-			int wanted = Math.max((int) Math.ceil(frameDt * speed * res / WaterSettings.cfl), (int) Math.ceil(frameDt / WaterSettings.maxDt));
-			steps = Mth.clamp(wanted, 1, clipDt != null ? WaterSettings.renderMaxStepsPerFrame : WaterSettings.maxStepsPerFrame);
-			stepDt = Math.min(frameDt / steps, WaterSettings.maxDt);
+			float fineness = Math.max(1.0F, (float) res / Math.max(1, WaterSettings.resolution));
+			float maxDt = WaterSettings.maxDt / fineness;
+			int maxSteps = clipDt != null ? WaterSettings.renderMaxStepsPerFrame : (int) Math.ceil(WaterSettings.maxStepsPerFrame * fineness);
+			int wanted = Math.max((int) Math.ceil(frameDt * speed * res / WaterSettings.cfl), (int) Math.ceil(frameDt / maxDt));
+			steps = Mth.clamp(wanted, 1, Math.max(1, maxSteps));
+			float cflDt = WaterSettings.cfl / (Math.max(speed, 0.5F) * res);
+			stepDt = Math.min(Math.min(frameDt / steps, maxDt), cflDt);
+			if (speed > 0.75F * WaterSettings.maxSpeed && now - this.lastFastLog > 10_000_000_000L) {
+				this.lastFastLog = now;
+				RealisticWater.LOGGER.info("Realistic Water: very fast water, {} blocks/s (limit {}): {} steps of {} ms this frame (max {}), {} cells per step at that speed",
+					String.format("%.1f", speed), WaterSettings.maxSpeed, steps, String.format("%.2f", stepDt * 1000.0F), maxSteps,
+					String.format("%.1f", speed * res * stepDt));
+			}
 		}
 		int sandSteps = 0;
 		float sandDt = frameDt;
-		if (!this.paused && !mc.isPaused()) {
+		if (!this.paused && !mc.isPaused() && !WaterReplay.get().waitingForMemory()) {
 			int sandRes = resolutionFor(Material.SAND);
 			float limit = Math.min(WaterSettings.sandCfl / (sandRes * sandWaveSpeed()), 1.0F / (sandRes * Math.max(fastestSand, 1e-3F)));
 			int wanted = (int) Math.ceil(frameDt / limit);
@@ -2332,14 +2699,14 @@ double x, double y, double z, float eighths) {
 		}
 		int leafSteps = 0;
 		float leafDt = frameDt;
-		if (!this.paused && !mc.isPaused()) {
+		if (!this.paused && !mc.isPaused() && !WaterReplay.get().waitingForMemory()) {
 			float limit = 0.5F / (resolutionFor(Material.LEAVES) * Math.max(fastestLeaf, 2.0F));
 			leafSteps = Mth.clamp((int) Math.ceil(frameDt / limit), 1, clipDt != null ? Integer.MAX_VALUE : Math.max(1, WaterSettings.leafMaxStepsPerFrame));
 			leafDt = Math.min(frameDt / leafSteps, limit);
 		}
 		int steamSteps = 0;
 		float steamDt = frameDt;
-		if (!this.paused && !mc.isPaused()) {
+		if (!this.paused && !mc.isPaused() && !WaterReplay.get().waitingForMemory()) {
 			float limit = 0.5F / (resolutionFor(Material.STEAM) * Math.max(fastestSteam, 2.0F));
 			steamSteps = Mth.clamp((int) Math.ceil(frameDt / limit), 1, clipDt != null ? Integer.MAX_VALUE : Math.max(1, WaterSettings.leafMaxStepsPerFrame));
 			steamDt = Math.min(frameDt / steamSteps, limit);
@@ -2407,18 +2774,44 @@ double x, double y, double z, float eighths) {
 			depthView = this.layerDepth.view;
 		}
 
-		VkCommandBuffer cb = Vk.encoder().allocateAndBeginTransientCommandBuffer();
-		Vk.beginRecording(cb);
-		Vk.barrier(cb);
-		if (target.layer()) {
-			VkTex.copy(cb, target.depthImage(), depthImage, VK10.VK_IMAGE_ASPECT_DEPTH_BIT, width, height);
-			Vk.barrier(cb);
+		boolean splitSim = WaterReplay.get().driving() || LiveProfile.perShader();
+		VkCommandBuffer simCb = splitSim ? me.skaffy.client.vk.SplitSubmit.begin() : Vk.encoder().allocateAndBeginTransientCommandBuffer();
+		Vk.beginRecording(simCb);
+		me.skaffy.client.vk.GpuTimer.begin(simCb, WaterReplay.get().driving() && ClipRecorder.get().isRecording() || LiveProfile.active());
+		for (WaterRegion r : this.regions) {
+			if (r.sparse != null) {
+				r.sparse.recordClears(simCb);
+				int[] solids = r.sparse.takeSolidRange();
+				if (solids != null) {
+					r.solidsDirty(solids[0], solids[1]);
+				}
+			}
 		}
-		this.frameView.fill(cb, 0);
+		Vk.barrier(simCb);
+		this.frameView.fill(simCb, 0);
 		if (this.cameraUnderSea) {
-			this.frameView.fill(cb, 0, 4, Float.floatToRawIntBits(1.0F));
+			this.frameView.fill(simCb, 0, 4, Float.floatToRawIntBits(1.0F));
 		}
-		Vk.barrier(cb);
+		Vector3f sunWorld = sunWorld(levelState.skyRenderState);
+		this.causticsThisFrame = !WaterSettings.ultraFlowLook && WaterSettings.ultraCaustics && WaterSettings.ultraCausticStrength > 0.0F && sunWorld.y >= 0.2F
+			&& active.stream().anyMatch(r -> r.ultra && r.background == null);
+		if (this.causticsThisFrame) {
+			if (this.causticMap == null) {
+				this.causticMap = VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
+				this.causticSmooth = VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
+				this.causticsWereOn = false;
+			}
+			this.causticMap.fill(simCb, 0);
+			if (!this.causticsWereOn) {
+				this.causticSmooth.fill(simCb, 0);
+			}
+		}
+		this.causticsWereOn = this.causticsThisFrame;
+		BlockState cameraBlock = level.getBlockState(BlockPos.containing(cam));
+		this.cameraInUltra = RealisticWaterBlock.isUltra(cameraBlock) && !cameraBlock.getFluidState().isEmpty();
+		this.renderer.causticMap = this.causticsThisFrame ? this.causticSmooth : null;
+		Vk.barrier(simCb);
+		me.skaffy.client.vk.GpuTimer.mark(simCb, "setup");
 		boolean readFill = !this.paused;
 		List<WaterRenderer.Body> waterBodies = new ArrayList<>();
 		List<WaterRenderer.Body> sandBodies = new ArrayList<>();
@@ -2480,19 +2873,39 @@ double x, double y, double z, float eighths) {
 				r.packMesh = null;
 			}
 			int slot = Vk.ringSlot() * this.slotsPerFrame + FIXED_SLOTS + i;
+			if (r.sparse != null && !r.sparse.ready()) {
+				r.reserveCapacity(simCb, this.sourcesFor(r).size());
+				this.writeGlobals(mc, lvl, r, slot, sand ? sandDt : leaves ? leafDt : gas ? steamDt : stepDt, width, height, List.of());
+				Desc warmUbo = Desc.ubo(this.uboRing, (long) slot * UBO_SLOT, UBO_SIZE);
+				SparseGrid warm = r.sparse;
+				recordings.add(() -> {
+					r.recordSparseWarmup(simCb, warmUbo);
+					Vk.barrier(simCb);
+					warm.recordRows(simCb, warmUbo, r);
+				});
+				continue;
+			}
 			List<float[]> removals = r.takeRemovals();
-			r.portalSinks = gas || r.material == Material.CUSTOM ? List.of() : this.portalSinks(lvl, r, bg != null ? bg.portals : this.portalBlocks);
-			r.reserveCapacity(cb, this.sourcesFor(r).size());
+			r.portalSinks = gas || r.material.isCustom() ? List.of() : this.portalSinks(lvl, r, bg != null ? bg.portals : this.portalBlocks);
+			r.reserveCapacity(simCb, this.sourcesFor(r).size());
 			int numSources = this.writeGlobals(mc, lvl, r, slot, sand ? sandDt : leaves ? leafDt : gas ? steamDt : stepDt, width, height, removals);
 			Desc ubo = Desc.ubo(this.uboRing, (long) slot * UBO_SLOT, UBO_SIZE);
 			FlowProbe probe = r.material == Material.WATER && bg == null && isHost() ? flowProbe(level, r) : null;
 			int frame = this.frameCounter;
 			VkBuf view = this.frameView;
 			int removalCount = removals.size();
+			VkBuf caustics = this.causticsThisFrame && r.ultra && bg == null ? this.causticMap : null;
 			recordings.add(() -> {
-				r.record(cb, ubo, regionSteps, numSources, frame, view, removalCount, regionBlasts);
+				r.record(simCb, ubo, regionSteps, numSources, frame, view, removalCount, regionBlasts);
+				if (r.sparse != null) {
+					Vk.barrier(simCb);
+					r.sparse.recordRows(simCb, ubo, r);
+				}
 				if (probe != null) {
-					r.recordFlowProbe(cb, ubo, probe.points(), probe.owners(), probe.count());
+					r.recordFlowProbe(simCb, ubo, probe.points(), probe.owners(), probe.count());
+				}
+				if (caustics != null) {
+					r.recordCaustics(simCb, ubo, caustics, sunWorld);
 				}
 			});
 			WaterRenderer.Body body = new WaterRenderer.Body(r, ubo);
@@ -2503,8 +2916,35 @@ double x, double y, double z, float eighths) {
 				(sand ? sandBodies : leaves ? leafBodies : gas ? steamBodies : waterBodies).add(body);
 			}
 		}
-		Vk.interleave(cb, recordings);
-		Vk.barrier(cb);
+		Vk.interleave(simCb, recordings);
+		Vk.barrier(simCb);
+		if (this.causticsThisFrame && this.causticSmooth != null) {
+			if (this.causticResolve == null) {
+				this.causticResolve = new me.skaffy.client.vk.ComputeProgram("caustics_resolve.comp", Desc.UBO, Desc.SSBO, Desc.SSBO);
+			}
+			int texels = CAUSTIC_SIZE * CAUSTIC_SIZE;
+			float take = Math.min(1.0F, 0.35F * 60.0F * Math.max(frameDt, 1.0F / 240.0F));
+			this.causticResolve.bind(simCb, Desc.ubo(this.uboRing, (long) (Vk.ringSlot() * this.slotsPerFrame) * UBO_SLOT, UBO_SIZE),
+				Desc.ssbo(this.causticMap), Desc.ssbo(this.causticSmooth));
+			this.causticResolve.push(simCb, texels, 0, 0, 0, Float.floatToRawIntBits(take), 0, 0, 0);
+			this.causticResolve.dispatch(simCb, me.skaffy.client.vk.ComputeProgram.groups(texels, 256), 1, 1);
+			Vk.barrier(simCb);
+		}
+		me.skaffy.client.vk.GpuTimer.mark(simCb, "simulation+caustics");
+		VkCommandBuffer cb;
+		if (splitSim) {
+			this.renderer.buildSurfaces(simCb, waterBodies, target.layer());
+			me.skaffy.client.vk.GpuTimer.mark(simCb, "surface building");
+			me.skaffy.client.vk.SplitSubmit.finish();
+			cb = Vk.encoder().allocateAndBeginTransientCommandBuffer();
+			Vk.beginRecording(cb);
+		} else {
+			cb = simCb;
+		}
+		if (target.layer()) {
+			VkTex.copy(cb, target.depthImage(), depthImage, VK10.VK_IMAGE_ASPECT_DEPTH_BIT, width, height);
+			Vk.barrier(cb);
+		}
 		for (WaterRenderer.Body body : packBodies) {
 			if (!body.region().material.isLeaves()) {
 				body.region().recordPackMesh(cb, body.ubo());
@@ -2669,6 +3109,7 @@ double x, double y, double z, float eighths) {
 			}
 		}
 		Vk.barrier(cb);
+		me.skaffy.client.vk.GpuTimer.mark(cb, "water drawing (rest)");
 		if (!target.layer() && !steamBodies.isEmpty()) {
 			List<WaterRenderer.Body> drawNow = new ArrayList<>();
 			for (WaterRenderer.Body body : steamBodies) {
@@ -2686,6 +3127,8 @@ double x, double y, double z, float eighths) {
 				Vk.barrier(cb);
 			}
 		}
+		me.skaffy.client.vk.GpuTimer.mark(cb, "steam, grass, trees, rest");
+		me.skaffy.client.vk.GpuTimer.end();
 		Vk.endRecording();
 		Vk.check(VK10.vkEndCommandBuffer(cb), "vkEndCommandBuffer");
 		Vk.encoder().execute(cb);
@@ -2839,6 +3282,7 @@ double x, double y, double z, float eighths) {
 			Vk.encoder().execute(cb);
 		} catch (RuntimeException e) {
 			Vk.endRecording();
+			me.skaffy.client.vk.SplitSubmit.abandon();
 			this.failed = true;
 			RealisticWater.LOGGER.error("Realistic Water late draw failed; disabling the simulation", e);
 		} finally {
@@ -2924,8 +3368,9 @@ double x, double y, double z, float eighths) {
 		putInts(b, o + 32, r.fluidCapacity, r.wwCapacity, entityCount, this.frameCounter);
 		int sourceCount = sand ? 0 : this.writeSources(r, b, o + 2112);
 		boolean whitewater = r.ocean != null ? WaterSettings.oceanWhitewater : WaterSettings.whitewater;
+		float foamBoost = r.ultra ? Math.max(WaterSettings.ultraFoam, 0.0F) * PARTICLES_PER_CELL / r.particlesPerCell() : 1.0F;
 		putInts(b, o + 48, r.whitewaterOn() ? 1 : 0, sourceCount, !sand && this.localPlayerFirst ? 1 : 0,
-			WaterSettings.wwCellLimit);
+			Math.round(WaterSettings.wwCellLimit * Math.max(foamBoost, 1.0F)));
 		boolean lively = WaterSettings.simulationStyle == 2 && r.material == Material.WATER && r.ocean == null;
 		float gravityScale = custom != null ? custom.get(LiquidParam.GRAVITY) * (WaterSettings.simulationStyle == 2 ? STYLE2_GRAVITY : 1.0F)
 			: lively ? STYLE2_GRAVITY : 1.0F;
@@ -2933,16 +3378,19 @@ double x, double y, double z, float eighths) {
 		float flipRatio = custom != null ? 0.995F - 0.15F * (1.0F - custom.get(LiquidParam.SPLASH)) : r.ocean != null ? WaterSettings.oceanFlipRatio : lava ? WaterSettings.lavaFlipRatio : slime ? WaterSettings.slimeFlipRatio
 			: WaterSettings.flipRatio;
 		float flip = (float) Math.pow(flipRatio, dt * 60.0F);
-		putFloats(b, o + 80, flip, PARTICLES_PER_CELL, slime || custom != null && custom.viscous() ? WaterSettings.slimeVolumeCorrection : WaterSettings.volumeCorrection, 0.0F);
+		float calmKeep = r.material == Material.WATER ? 1.0F - 0.1F * Mth.clamp(WaterSettings.calmDamping, 0.0F, 1.0F) : 0.0F;
+		putFloats(b, o + 80, flip, r.particlesPerCell(), slime || custom != null && custom.viscous() ? WaterSettings.slimeVolumeCorrection : WaterSettings.volumeCorrection, calmKeep);
 		float maxSpeed = (custom != null ? custom.get(LiquidParam.TOP_SPEED) : lava ? WaterSettings.lavaMaxSpeed : slime ? WaterSettings.slimeMaxSpeed : leaves ? WaterSettings.leafMaxSpeed : WaterSettings.maxSpeed) * res;
-		putFloats(b, o + 96, maxSpeed, h, this.simTime, 0.0F);
-		putFloats(b, o + 112, WaterSettings.wwTrappedAirRate, WaterSettings.wwWaveCrestRate, WaterSettings.wwEnergyMin, WaterSettings.wwEnergyMax);
+		putFloats(b, o + 96, maxSpeed, h, this.simTime, Math.max(0.5F, WaterSettings.cfl));
+		putFloats(b, o + 112, WaterSettings.wwTrappedAirRate * foamBoost, WaterSettings.wwWaveCrestRate * foamBoost, WaterSettings.wwEnergyMin,
+			WaterSettings.wwEnergyMax);
 		putFloats(b, o + 128, WaterSettings.wwTrappedAirMin, WaterSettings.wwTrappedAirMax, WaterSettings.wwWaveCrestMin, WaterSettings.wwWaveCrestMax);
 		putFloats(b, o + 144, WaterSettings.wwFoamLifeMin, WaterSettings.wwFoamLifeMax, WaterSettings.wwBubbleBuoyancy, WaterSettings.wwBubbleDrag);
-		putFloats(b, o + 160, WaterSettings.wwSprayDrag, WaterSettings.wwSprayThreshold, WaterSettings.wwBubbleThreshold, WaterSettings.wwMaxPerParticle);
+		putFloats(b, o + 160, WaterSettings.wwSprayDrag, WaterSettings.wwSprayThreshold, WaterSettings.wwBubbleThreshold,
+			WaterSettings.wwMaxPerParticle * Math.max(foamBoost, 1.0F));
 
 		boolean sea = r.ocean != null;
-		float glint = this.writeLook(b, o, camera, sky, width, height, lava, slime, sand, leaves, h, sea);
+		float glint = this.writeLook(b, o, camera, sky, width, height, lava, slime, sand, leaves, h * r.particleScale(), sea);
 		b.putFloat(o + 4460, WaterSettings.simulationStyle == 2 && !sea ? 1.0F : 0.0F);
 		Vec3 cam = camera.pos;
 		putFloats(b, o + 432, (float) (r.ox - cam.x), (float) (r.oy - cam.y), (float) (r.oz - cam.z), h);
@@ -2976,13 +3424,15 @@ double x, double y, double z, float eighths) {
 		putFloats(b, o + 3824, specular, WaterSettings.wetDarkening, WaterSettings.filmShading, WaterSettings.foamBubbleSize);
 
 		if (sand) {
-			double phi = Math.toRadians(WaterSettings.sandFrictionAngle);
+			boolean powder = r.material == Material.CUSTOM_POWDER && custom != null;
+			double phi = Math.toRadians(powder ? custom.get(LiquidParam.PILE_ANGLE) : WaterSettings.sandFrictionAngle);
 			float alpha = (float) (Math.sqrt(2.0 / 3.0) * 2.0 * Math.sin(phi) / (3.0 - Math.sin(phi)));
 			float e = PARTICLES_PER_CELL * WaterSettings.sandStiffness * res * res;
 			float mu = e / (2.0F * (1.0F + SAND_POISSON));
 			float lambda = e * SAND_POISSON / ((1.0F + SAND_POISSON) * (1.0F - 2.0F * SAND_POISSON));
-			putFloats(b, o + 3840, r.material.shaderId(), alpha, WaterSettings.sandCohesion, 1.0F);
-			putFloats(b, o + 3856, mu, lambda, Math.max(1, WaterSettings.sandGrainsPerParticle), WaterSettings.sandGrainSize);
+			putFloats(b, o + 3840, r.material.shaderId(), alpha, powder ? custom.get(LiquidParam.CLUMPING) : WaterSettings.sandCohesion, 1.0F);
+			putFloats(b, o + 3856, mu, lambda, Math.max(1, WaterSettings.sandGrainsPerParticle),
+				WaterSettings.sandGrainSize * (powder ? custom.get(LiquidParam.GRAIN_SIZE) : 1.0F));
 			float impactViscosity = WaterSettings.sandImpactDamping * 0.25F / Math.max(dt, 1e-5F);
 			putFloats(b, o + 3872, WaterSettings.sandWallFriction, 1.0F / PARTICLES_PER_CELL, impactViscosity, WaterSettings.sandImpactRate);
 		} else {
@@ -2990,7 +3440,8 @@ double x, double y, double z, float eighths) {
 			float strandedTime = lava ? WaterSettings.lavaStrandedTime : slime ? WaterSettings.slimeStrandedTime : WaterSettings.strandedTime;
 			int strandedNeighbors = lava ? WaterSettings.lavaStrandedNeighbors : slime ? WaterSettings.slimeStrandedNeighbors : WaterSettings.strandedNeighbors;
 			float strandedCount = strandedThreshold(strandedNeighbors, res, slime ? 4 : 6);
-			float filmDepth = (lava ? WaterSettings.lavaFilmDepth : slime ? WaterSettings.slimeFilmDepth : WaterSettings.filmDepth) * res;
+			float filmDepth = (lava ? WaterSettings.lavaFilmDepth : slime ? WaterSettings.slimeFilmDepth
+				: r.ultra ? Math.max(WaterSettings.ultraFilmDepth, 0.0F) : WaterSettings.filmDepth) * res;
 			float adhesion = slime ? WaterSettings.slimeAdhesion : 0.0F;
 			float entityStick = slime ? Mth.clamp(WaterSettings.slimeEntityStick, 0.0F, 1.0F) : 0.0F;
 			putFloats(b, o + 3840, r.material.shaderId(), adhesion, entityStick, 1.0F);
@@ -3038,6 +3489,12 @@ double x, double y, double z, float eighths) {
 			putFloats(b, o + 3856, WaterSettings.steamSwirl * 0.9F, 0.15F, 0.0F, 0.0F);
 			putFloats(b, o + 3872, Math.max(WaterSettings.fireFlameSize, 1e-3F), Mth.clamp(WaterSettings.fireFlameOpacity, 0.0F, 1.0F),
 				WaterSettings.fireFlameBrightness, 0.0F);
+		} else if (r.material == Material.CUSTOM_GAS && custom != null) {
+			float puff = custom.get(LiquidParam.PUFF_SIZE);
+			putFloats(b, o + 3840, Material.CUSTOM_GAS.shaderId(), custom.get(LiquidParam.GAS_LIFE), custom.get(LiquidParam.RISE), WaterSettings.steamDrag);
+			putFloats(b, o + 3856, custom.get(LiquidParam.SWIRL), WaterSettings.steamBurst * 0.4F, WaterSettings.steamEntityPush, 0.0F);
+			putFloats(b, o + 3872, Math.max(WaterSettings.steamParticleSize * 1.6F * puff, 1e-3F), Mth.clamp(custom.get(LiquidParam.OPACITY), 0.0F, 1.0F),
+				0.75F, 1.0F);
 		} else if (r.material.isGas()) {
 			putFloats(b, o + 3840, Material.STEAM.shaderId(), Math.max(WaterSettings.steamLifetime, 0.1F), WaterSettings.steamBuoyancy,
 				WaterSettings.steamDrag);
@@ -3080,10 +3537,19 @@ double x, double y, double z, float eighths) {
 		b.putInt(o + 4480, split[0]).putInt(o + 4484, split[1]).putInt(o + 4488, split[2]).putInt(o + 4492, split[3]);
 		putFloats(b, o + 4128, Math.max(WaterSettings.boilBubbleSize, 0.0F), WaterSettings.boilBubbleRise, Math.max(WaterSettings.boilBubbleRate, 0.0F),
 			WaterSettings.boilClingTemperature);
-		if (custom != null) {
+		if (custom != null && r.material == Material.CUSTOM) {
 			this.writeCustomLiquid(b, o, level, r, custom, cam);
+		} else if (custom != null) {
+			float red = (float) Math.pow(custom.get(LiquidParam.RED) / 255.0F, 2.2);
+			float green = (float) Math.pow(custom.get(LiquidParam.GREEN) / 255.0F, 2.2);
+			float blue = (float) Math.pow(custom.get(LiquidParam.BLUE) / 255.0F, 2.2);
+			putFloats(b, o + LIQUID_A, 0.0F, custom.glow(), r.material == Material.CUSTOM_POWDER ? 1.0F : 2.0F, 0.0F);
+			putFloats(b, o + LIQUID_B, red, green, blue, Mth.clamp(custom.get(LiquidParam.OPACITY), 0.0F, 1.0F));
+		} else {
+			putFloats(b, o + LIQUID_A, 0.0F, 0.0F, 0.0F, 0.0F);
 		}
 		writeSea(b, o, level, levelState.worldPartialTicks, r.ox, r.oz, r);
+		this.writeUltra(b, o, r);
 		this.uboRing.flush(o, UBO_SIZE);
 		return sourceCount;
 	}
@@ -3161,8 +3627,7 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 
 		putFloats(b, o + 448, width, height, 1.0F / width, 1.0F / height);
 
-		Vector3f sunDir = new Matrix3f().rotateY((float) Math.toRadians(-90.0)).rotateX(sky.sunAngle).transform(new Vector3f(0.0F, 1.0F, 0.0F)).normalize();
-		Vector4f sunWorld = new Vector4f(sunDir, 0.0F);
+		Vector4f sunWorld = new Vector4f(sunWorld(sky), 0.0F);
 		Vector4f sunView = view.transform(new Vector4f(sunWorld));
 		float sunIntensity = Mth.clamp(sunWorld.y * 4.0F, 0.0F, 1.0F) * Mth.clamp(sky.rainBrightness, 0.0F, 1.0F);
 		putFloats(b, o + 464, sunView.x, sunView.y, sunView.z, sunIntensity);
@@ -3203,6 +3668,26 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		putFloats(b, o + 4144, camera.fogData.environmentalStart, camera.fogData.environmentalEnd, camera.fogData.renderDistanceStart,
 			camera.fogData.renderDistanceEnd);
 		return packWater ? 1.05F : 1.0F;
+	}
+
+	static Vector3f sunWorld(SkyRenderState sky) {
+		return new Matrix3f().rotateY((float) Math.toRadians(-90.0)).rotateX(sky.sunAngle).transform(new Vector3f(0.0F, 1.0F, 0.0F)).normalize();
+	}
+
+	private void writeUltra(ByteBuffer b, int o, @Nullable WaterRegion r) {
+		boolean ultra = r != null && r.ultra && r.ocean == null;
+		boolean water = r != null && r.material == Material.WATER && r.ocean == null;
+		float photons = Math.max(1, WaterSettings.ultraCausticPhotons);
+		float expected = 32.0F * photons * photons / (CAUSTIC_TEXELS * CAUSTIC_TEXELS);
+		putFloats(b, o + ULTRA_A, ultra ? 1.0F : 0.0F, ultra ? Math.max(WaterSettings.ultraSwirl, 0.0F) : 0.0F,
+			water && this.causticsThisFrame ? Math.max(WaterSettings.ultraCausticStrength, 0.0F) : 0.0F, water && this.cameraInUltra ? 1.0F : 0.0F);
+		putFloats(b, o + ULTRA_B, Math.max(WaterSettings.ultraDispersion, 0.0F), Math.max(WaterSettings.ultraTurbidity, 0.0F), photons, CAUSTIC_TEXELS);
+		putFloats(b, o + ULTRA_C, expected, CAUSTIC_SIZE, Math.max(WaterSettings.ultraRipples, 0.0F), water && this.causticsThisFrame ? 1.0F : 0.0F);
+		putFloats(b, o + ULTRA_D, Math.max(WaterSettings.ultraTint, 0.0F), Math.max(WaterSettings.ultraAeration, 0.0F), Math.max(WaterSettings.ultraDetail, 0.0F),
+			Math.max(8, WaterSettings.ultraTraceSteps));
+		putFloats(b, o + ULTRA_E, Math.max(WaterSettings.ultraFoamBrightness, 0.0F), ultra && WaterSettings.ultraSheets ? 1.0F : 0.0F, 0.0F, 0.0F);
+		putFloats(b, o + ULTRA_F, Math.max(WaterSettings.ultraFlowFoam, 0.0F), Math.max(WaterSettings.ultraFlowRipples, 0.0F),
+			Math.max(WaterSettings.ultraFlowSwell, 0.0F), Math.max(WaterSettings.ultraFlowClarity, 0.05F));
 	}
 
 	static float strandedThreshold(int neighbors, int res, int referenceRes) {
@@ -3334,6 +3819,7 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		b.putInt(o + 4480, me.skaffy.client.vk.SplitBuf.WHOLE).putInt(o + 4484, me.skaffy.client.vk.SplitBuf.WHOLE)
 			.putInt(o + 4488, me.skaffy.client.vk.SplitBuf.WHOLE).putInt(o + 4492, me.skaffy.client.vk.SplitBuf.perPart(WaterRegion.PARTICLE_BYTES));
 		writeSea(b, o, level, levelState.worldPartialTicks, bx, bz, null);
+		this.writeUltra(b, o, null);
 		this.uboRing.flush(o, UBO_SIZE);
 	}
 
@@ -3355,6 +3841,7 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		putInts(b, o, 0, 0, 0, 0);
 		putFloats(b, o + 432, 0.0F, 0.0F, 0.0F, 1.0F);
 		putFloats(b, o + 4144, 1.0e9F, 2.0e9F, 1.0e9F, 2.0e9F);
+		this.writeUltra(b, o, null);
 		this.uboRing.flush(o, UBO_SIZE);
 		return Desc.ubo(this.uboRing, (long) slot * UBO_SLOT, UBO_SIZE);
 	}
@@ -3480,11 +3967,24 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 			double iy = Mth.lerp(partialTick, e.yo, e.getY());
 			double iz = Mth.lerp(partialTick, e.zo, e.getZ());
 			AABB box = e.getBoundingBox().move(ix - e.getX(), iy - e.getY(), iz - e.getZ());
+			boolean model = WaterSettings.modelCollision && e instanceof net.minecraft.world.entity.LivingEntity living && ModelShape.modelShaped(mc, living)
+				&& n + 1 + ModelShape.CAPSULES <= MAX_ENTITIES;
 			int base = o + n * 48;
 			putFloats(b, base, (float) (box.minX - r.ox) * res, (float) (box.minY - r.oy) * res, (float) (box.minZ - r.oz) * res, 0.0F);
 			putFloats(b, base + 16, (float) (box.maxX - r.ox) * res, (float) (box.maxY - r.oy) * res, (float) (box.maxZ - r.oz) * res, 0.0F);
-			putFloats(b, base + 32, (float) (e.getX() - e.xo) * 20.0F * res, (float) (e.getY() - e.yo) * 20.0F * res, (float) (e.getZ() - e.zo) * 20.0F * res, 0.0F);
+			putFloats(b, base + 32, (float) (e.getX() - e.xo) * 20.0F * res, (float) (e.getY() - e.yo) * 20.0F * res, (float) (e.getZ() - e.zo) * 20.0F * res,
+				model ? ENTITY_OUTLINE : 0.0F);
 			n++;
+			if (model) {
+				float minRadius = 0.8F;
+				for (ModelShape.Capsule c : ModelShape.capsules((net.minecraft.world.entity.LivingEntity) e, partialTick, this.frameCounter)) {
+					int cb = o + n * 48;
+					putFloats(b, cb, (float) (c.ax() - r.ox) * res, (float) (c.ay() - r.oy) * res, (float) (c.az() - r.oz) * res, Math.max(c.radius() * res, minRadius));
+					putFloats(b, cb + 16, (float) (c.bx() - r.ox) * res, (float) (c.by() - r.oy) * res, (float) (c.bz() - r.oz) * res, 0.0F);
+					putFloats(b, cb + 32, c.vx() * res, c.vy() * res, c.vz() * res, ENTITY_CAPSULE);
+					n++;
+				}
+			}
 		}
 		if (!pumps) {
 			n = this.writePistons(mc.level, r, b, o, this.writeWaveMakers(mc.level, r, b, o, n), window, partialTick);
@@ -3492,6 +3992,8 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		return n;
 	}
 
+	private static final float ENTITY_CAPSULE = 7.0F;
+	private static final float ENTITY_OUTLINE = 8.0F;
 	private static final float PISTON_BLOCKS_PER_SECOND = 10.0F;
 	private static final float PISTON_ENTITY = 6.0F;
 	private static final double PISTON_HEAD_DEPTH = 0.5;
@@ -3963,6 +4465,7 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		this.recentBlasts.clear();
 		this.sources.clear();
 		this.customSpringSlots.clear();
+		this.ultraSprings.clear();
 		this.chunkScanQueue.clear();
 		this.waveMakers.clear();
 		this.waterDrains.clear();
@@ -4032,7 +4535,7 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		}
 		BackgroundWorld world = null;
 		for (WaterRegion r : this.regions) {
-			if (!r.material.syncs() || r.material == Material.CUSTOM || r.boxWorld == null || !r.initialized() || !this.nearPortal(r)) {
+			if (!r.material.syncs() || r.material.isCustom() || r.boxWorld == null || !r.initialized() || !this.nearPortal(r)) {
 				continue;
 			}
 			if (world == null) {
@@ -4138,6 +4641,8 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 
 	public void shutdown() {
 		ClipRecorder.get().shutdown();
+		WaterReplay.get().shutdown();
+		me.skaffy.client.vk.GpuTimer.close();
 		me.skaffy.client.jelly.JellyWorld.shutdown();
 		me.skaffy.client.ice.IceWorld.shutdown();
 		me.skaffy.client.heat.HotBlocks.shutdown();
@@ -4160,6 +4665,18 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		if (this.renderer != null) {
 			this.renderer.close();
 			this.renderer = null;
+		}
+		if (this.causticResolve != null) {
+			Vk.destroyLater(this.causticResolve);
+			this.causticResolve = null;
+		}
+		if (this.causticSmooth != null) {
+			Vk.destroyLater(this.causticSmooth);
+			this.causticSmooth = null;
+		}
+		if (this.causticMap != null) {
+			Vk.destroyLater(this.causticMap);
+			this.causticMap = null;
 		}
 		if (this.steamRenderer != null) {
 			this.steamRenderer.close();
@@ -4204,6 +4721,8 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 			this.frameView = null;
 		}
 		WaterRegion.closePrograms();
+		SparseGrid.closePrograms();
 		Vk.flushDeferredNow();
+		me.skaffy.client.vk.SplitSubmit.close();
 	}
 }

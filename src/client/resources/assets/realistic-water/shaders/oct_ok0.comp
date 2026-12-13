@@ -1,0 +1,32 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 2) writeonly buffer OctOk { uint octOk[]; };
+
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+bool water(ivec3 c) {
+    return inBox(c) && (cellFlags[cellIndex(c)] & 0xFFu) == CELL_FLUID;
+}
+
+void main() {
+    int t = int(GID_U);
+    ivec3 d = boxDims();
+    if (t >= d.x * d.y * d.z) {
+        return;
+    }
+    ivec3 c = boxCell(t);
+    bool ok = water(c);
+    int r = pc.a.x;
+    for (int z = -r; z <= r && ok; z++) {
+        for (int y = -r; y <= r && ok; y++) {
+            for (int x = -r; x <= r && ok; x++) {
+                ok = water(c + ivec3(x, y, z));
+            }
+        }
+    }
+    octOk[octIndex(0, c - G.boxMin.xyz)] = ok ? 1u : 0u;
+}

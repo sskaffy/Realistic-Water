@@ -84,6 +84,7 @@ public class RealisticWaterClient implements ClientModInitializer {
 		me.skaffy.client.trees.FallenLeaves.init();
 		me.skaffy.client.jelly.JellyModel.register();
 		me.skaffy.client.ice.IceModel.register();
+		me.skaffy.client.glass.CustomBlockModel.register();
 		me.skaffy.client.snow.SnowModel.register();
 		me.skaffy.client.jelly.GelItemProperty.register();
 		RealisticGrass.init();
@@ -152,10 +153,15 @@ public class RealisticWaterClient implements ClientModInitializer {
 		ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(me.skaffy.liquid.CustomLiquids::clearClient));
 		ClientPlayNetworking.registerGlobalReceiver(me.skaffy.net.LiquidDefsPayload.TYPE, (payload, context) -> context.client().execute(() -> {
 			me.skaffy.liquid.CustomLiquids.setClient(payload.liquids());
+			me.skaffy.client.glass.GlassShatter.definitionsChanged(context.client());
 			if (context.client().gui.screen() instanceof me.skaffy.client.liquid.LiquidEditorScreen editor) {
 				editor.definitionsChanged();
 			}
 		}));
+		ClientPlayNetworking.registerGlobalReceiver(me.skaffy.net.CustomGasPayload.TYPE, (payload, context) -> context.client().execute(
+			() -> WaterWorld.get().addCustomGas(payload.slot(), payload.x(), payload.y(), payload.z(), payload.blocks())));
+		ClientLifecycleEvents.CLIENT_STARTED.register(me.skaffy.client.glass.GlassShatter::register);
+		me.skaffy.client.glass.GlassShatter.registerClick();
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> water.shutdown());
 	}
 

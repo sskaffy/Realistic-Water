@@ -1,0 +1,157 @@
+#version 450
+
+#include "common.glsl"
+#include "ultra_water.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) readonly buffer Count { int cellCount[]; };
+layout(std430, binding = 2) readonly buffer Static { uint staticSolid[]; };
+layout(std430, binding = 3) buffer Caustics { uint causticMap[]; };
+layout(push_constant) uniform PC { ivec4 a; ivec4 b; } pc;
+
+#define WET_UNIT 32.0
+#define DRY_ONE (1u << 22)
+
+float countAt(ivec3 c) {
+    return inBox(c) ? float(cellCount[cellIndex(c)]) : 0.0;
+}
+
+float occupancy(vec3 p) {
+    vec3 q = p - 0.5;
+    ivec3 b = ivec3(floor(q));
+    vec3 f = q - vec3(b);
+    float s = 0.0;
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        vec3 w3 = mix(1.0 - f, f, vec3(o));
+        s += w3.x * w3.y * w3.z * countAt(b + o);
+    }
+    return s / max(G.simA.y, 1.0);
+}
+
+vec3 occGradient(vec3 p) {
+    const float E = 0.75;
+    return vec3(occupancy(p + vec3(E, 0.0, 0.0)) - occupancy(p - vec3(E, 0.0, 0.0)),
+                occupancy(p + vec3(0.0, E, 0.0)) - occupancy(p - vec3(0.0, E, 0.0)),
+                occupancy(p + vec3(0.0, 0.0, E)) - occupancy(p - vec3(0.0, 0.0, E)));
+}
+
+bool solidCell(ivec3 c) {
+    return inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
+
+vec3 worldOf(vec3 p) {
+    return G.misc.yzw + G.domainOrigin.xyz + p * G.domainOrigin.w;
+}
+
+int texelIndex(ivec2 t) {
+    int n = int(G.ultraC.y + 0.5);
+    t = ((t % n) + n) % n;
+    return (t.x + t.y * n) * 2;
+}
+
+void splat(vec3 world, float floorY, bool wet) {
+    float tpb = G.ultraB.w;
+    vec2 t = world.xz * tpb - 0.5;
+    ivec2 b = ivec2(floor(t));
+    vec2 f = t - vec2(b);
+    uint height = floatBitsToUint(floorY + 1024.0);
+    if (!wet) {
+        int i = texelIndex(ivec2(floor(world.xz * tpb)));
+        atomicAdd(causticMap[i], DRY_ONE);
+        atomicMax(causticMap[i + 1], height);
+        return;
+    }
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        uint units = uint(w * WET_UNIT + 0.5);
+        if (units == 0u) {
+            continue;
+        }
+        int i = texelIndex(b + o);
+        atomicAdd(causticMap[i], units);
+        atomicMax(causticMap[i + 1], height);
+    }
+}
+
+void main() {
+    int id = int(GID_U);
+    int nxp = pc.a.x;
+    int nzp = pc.a.y;
+    if (id >= nxp * nzp) {
+        return;
+    }
+
+    vec2 lxz = vec2(intBitsToFloat(pc.a.z), intBitsToFloat(pc.a.w));
+    vec3 L = vec3(lxz.x, sqrt(max(1.0 - dot(lxz, lxz), 0.0)), lxz.y);
+    if (L.y < 0.2 || G.sunDir.w <= 0.0) {
+        return;
+    }
+    float spacing = intBitsToFloat(pc.b.z);
+    vec3 p = vec3(intBitsToFloat(pc.b.x) + (float(id % nxp) + 0.5) * spacing, intBitsToFloat(pc.b.w),
+        intBitsToFloat(pc.b.y) + (float(id / nxp) + 0.5) * spacing);
+    vec3 dir = -L;
+    const float STEP = 0.5;
+    bool inWater = false;
+    bool wet = false;
+    float bottom = float(G.boxMin.y) - 1.0;
+    float footprint = spacing * G.domainOrigin.w;
+    int maxSteps = int((p.y - bottom) / (STEP * 0.2)) + 8;
+    maxSteps = min(maxSteps, 4096);
+    vec3 prev = p;
+    for (int s = 0; s < maxSteps; s++) {
+        prev = p;
+        p += dir * STEP;
+        if (p.y < bottom || p.x < -1.0 || p.z < -1.0 || p.x > float(NX) + 1.0 || p.z > float(NZ) + 1.0) {
+            return;
+        }
+        ivec3 c = ivec3(floor(p));
+        if (solidCell(c)) {
+            ivec3 pc0 = ivec3(floor(prev));
+            if (pc0.y > c.y && !solidCell(c + ivec3(0, 1, 0))) {
+                vec3 hit = vec3(p.x, float(c.y + 1), p.z);
+                if (dir.y < -1e-4) {
+                    hit.xz = prev.xz + dir.xz * ((float(c.y + 1) - prev.y) / dir.y);
+                }
+                splat(worldOf(hit), worldOf(hit).y, wet);
+            }
+            return;
+        }
+        float occ = occupancy(p);
+        if (!inWater && occ >= 0.5) {
+            vec3 lo = prev;
+            vec3 hi = p;
+            for (int k = 0; k < 4; k++) {
+                vec3 mid = 0.5 * (lo + hi);
+                if (occupancy(mid) >= 0.5) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            p = hi;
+            vec3 g = occGradient(p);
+            vec3 n = length(g) > 1e-4 ? -normalize(g) : vec3(0.0, 1.0, 0.0);
+            vec3 w = worldOf(p);
+            n = ultraRippled(n, ultraRippleSlope(w.xz, G.simB.z, footprint));
+            if (dot(n, dir) > 0.0) {
+                n = -n;
+            }
+            vec3 t = refract(dir, n, 1.0 / ULTRA_ETA);
+            dir = dot(t, t) > 0.0 ? normalize(t) : reflect(dir, n);
+            inWater = true;
+            wet = true;
+        } else if (inWater && occ < 0.3) {
+            vec3 g = occGradient(p);
+            if (length(g) > 1e-4) {
+                vec3 n = normalize(g);
+                if (dot(n, dir) > 0.0) {
+                    n = -n;
+                }
+                vec3 t = refract(dir, n, ULTRA_ETA);
+                dir = dot(t, t) > 0.0 ? normalize(t) : reflect(dir, n);
+            }
+            inWater = false;
+        }
+    }
+}

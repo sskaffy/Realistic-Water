@@ -3,11 +3,19 @@
 layout(local_size_x = 256) in;
 layout(std430, binding = 1) readonly buffer Flags { uint cellFlags[]; };
 layout(std430, binding = 2) writeonly buffer MgFlags { uint mgFlags[]; };
+layout(std430, binding = 3) writeonly buffer TileFlags { uint tileFlags[]; };
+#define TILES_NO_LIST
+#include "mg_tiles.glsl"
 
 void main() {
     int t = int(GID_U);
     if (t < G.boxMin.w) {
-        int i = cellIndex(boxCell(t));
-        mgFlags[i] = cellFlags[i] & 0xFFu;
+        ivec3 c = boxCell(t);
+        int i = cellIndex(c);
+        uint f = cellFlags[i] & 0xFFu;
+        mgFlags[i] = f;
+        if (f == CELL_FLUID) {
+            tileFlags[tileOf(c)] = 1u;
+        }
     }
 }

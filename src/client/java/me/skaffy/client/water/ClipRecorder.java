@@ -39,6 +39,12 @@ public final class ClipRecorder {
 
 	private boolean capturing;
 	private int fps = 60;
+	private int samples = 1;
+	private static final int SPEED_WINDOW = 12;
+	private final ArrayDeque<Long> recentFrames = new ArrayDeque<>();
+	private @Nullable Runnable onDone;
+	private int @Nullable [] accum;
+	private long clipBaseNanos;
 	private int totalFrames;
 	private int framesSubmitted;
 	private int framesWritten;
@@ -71,7 +77,9 @@ public final class ClipRecorder {
 			this.clockStarted = true;
 			this.clockMs = realMs;
 		} else if (this.capturing) {
-			this.clockMs += 1000.0 / this.fps;
+			if (!held()) {
+				this.clockMs += 1000.0 / this.stepRate();
+			}
 		} else {
 			this.clockMs += realMs - this.lastRealMs;
 		}
@@ -88,7 +96,7 @@ public final class ClipRecorder {
 			this.turnY = 0.0;
 			return new double[]{dx, dy};
 		}
-		double clip = 1.0 / this.fps;
+		double clip = 1.0 / this.stepRate();
 		double scale = real > 0.0 ? Math.clamp(clip / real, 0.01, 4.0) : 1.0;
 		double follow = 1.0 - Math.exp(-clip / Math.max(WaterSettings.renderCameraSmoothing, 1.0e-4F));
 		this.turnX += (dx * scale - this.turnX) * follow;
@@ -97,7 +105,65 @@ public final class ClipRecorder {
 	}
 
 	public @Nullable Float fixedDt() {
-		return this.capturing ? 1.0F / this.fps : null;
+		return this.capturing ? (float) (1.0 / this.stepRate()) : null;
+	}
+
+	private static boolean held() {
+		return Minecraft.getInstance().isPaused() || WaterReplay.get().waitingForMemory();
+	}
+
+	private double stepRate() {
+		return (double) this.fps * this.samples;
+	}
+
+	public long nanos() {
+		if (!this.capturing) {
+			return System.nanoTime();
+		}
+		return this.clipBaseNanos + (long) (this.framesSubmitted * 1.0e9 / this.stepRate());
+	}
+
+	public double clipSeconds() {
+		return this.framesSubmitted / this.stepRate();
+	}
+
+	public List<String> overlayLines() {
+		java.util.ArrayList<String> out = new java.util.ArrayList<>();
+		WaterReplay replay = WaterReplay.get();
+		if (this.capturing || this.sink != null) {
+			int done = this.framesWritten / this.samples;
+			int total = Math.max(1, this.totalFrames / this.samples);
+			out.add(String.format("%s: frame %d / %d (%.0f%%)", replay.driving() ? "Replay render" : "Clip render", done, total, 100.0 * done / total));
+			out.add(String.format("%s - about %s left", this.speed(), this.remaining()));
+			if (replay.waitingForMemory()) {
+				out.add("Waiting for free GPU / system memory...");
+			}
+		} else {
+			String status = replay.statusLine();
+			if (status != null) {
+				out.add(status);
+			}
+		}
+		return out;
+	}
+
+	public static boolean rendering() {
+		return INSTANCE.capturing || WaterReplay.get().driving();
+	}
+
+	public boolean busy() {
+		return this.capturing || this.sink != null;
+	}
+
+	public String startReplay(double seconds, int fps, int samples, Runnable onDone) {
+		this.samples = Math.max(1, samples);
+		String result = this.startCapture(seconds, fps, "replay", false);
+		if (this.capturing) {
+			this.onDone = onDone;
+		} else {
+			this.samples = 1;
+		}
+		return result;
 	}
 
 	public boolean isRecording() {
@@ -106,6 +172,11 @@ public final class ClipRecorder {
 
 
 	public String start(double seconds, int fps) {
+		this.samples = 1;
+		return this.startCapture(seconds, fps, "clip", true);
+	}
+
+	private String startCapture(double seconds, int fps, String prefix, boolean freeze) {
 		if (this.capturing || this.sink != null) {
 			return "Already rendering (" + this.framesWritten + "/" + this.totalFrames + " frames). /water render stop cancels it.";
 		}
@@ -117,14 +188,16 @@ public final class ClipRecorder {
 		this.width = main.width;
 		this.height = main.height;
 		this.fps = fps;
-		this.totalFrames = Math.max(1, (int) Math.round(seconds * fps));
+		this.totalFrames = Math.max(1, (int) Math.round(seconds * fps)) * this.samples;
+		this.accum = this.samples > 1 ? new int[this.width * this.height * 4] : null;
 		this.framesSubmitted = 0;
 		this.framesWritten = 0;
+		this.recentFrames.clear();
 		this.lastFrameNanos = 0L;
 		this.paceNanos = 0.0;
 
 		Path clips = mc.gameDirectory.toPath().resolve("clips");
-		String name = "clip-" + STAMP.format(LocalDateTime.now());
+		String name = prefix + "-" + STAMP.format(LocalDateTime.now());
 		try {
 			Files.createDirectories(clips);
 			String ffmpeg = findFfmpeg();
@@ -146,7 +219,8 @@ public final class ClipRecorder {
 
 		this.capturing = true;
 		this.startedAtNanos = System.nanoTime();
-		String frozen = this.freezeWorld(mc) ? " The world is frozen so only the water moves (/water set renderFreezeWorld false to keep it ticking)." : "";
+		this.clipBaseNanos = System.nanoTime();
+		String frozen = freeze && this.freezeWorld(mc) ? " The world is frozen so only the water moves (/water set renderFreezeWorld false to keep it ticking)." : "";
 		RealisticWater.LOGGER.info("Rendering a {}s clip: {} frames at {} fps, {}x{} -> {}",
 			String.format("%.2f", seconds), this.totalFrames, fps, this.width, this.height, this.target);
 		return String.format("Rendering %.2fs of water: %d frames at %d fps, %dx%d. The game now runs at clip speed, not real "
@@ -175,7 +249,7 @@ public final class ClipRecorder {
 	}
 
 	public void captureFrame(Minecraft mc, boolean gameAdvanced) {
-		if (!this.capturing || !gameAdvanced) {
+		if (!this.capturing || !gameAdvanced || held()) {
 			return;
 		}
 		if (mc.level == null) {
@@ -201,7 +275,7 @@ public final class ClipRecorder {
 		if (this.framesSubmitted >= this.totalFrames) {
 			this.capturing = false;
 			RealisticWater.LOGGER.info("All {} frames submitted, waiting for the last readbacks", this.totalFrames);
-		} else if (WaterSettings.renderSteadyPreview) {
+		} else if (WaterSettings.renderSteadyPreview && this.onDone == null) {
 			this.pace();
 		}
 	}
@@ -245,6 +319,25 @@ public final class ClipRecorder {
 		if (out == null) {
 			return;
 		}
+		if (frame != null && this.accum != null) {
+			int[] sum = this.accum;
+			int n = Math.min(sum.length, frame.length);
+			for (int i = 0; i < n; i++) {
+				sum[i] += frame[i] & 0xFF;
+			}
+			if ((index + 1) % this.samples != 0) {
+				frame = null;
+			} else {
+				int half = this.samples / 2;
+				for (int i = 0; i < n; i++) {
+					frame[i] = (byte) ((sum[i] + half) / this.samples);
+					sum[i] = 0;
+				}
+				for (int i = 3; i < n; i += 4) {
+					frame[i] = (byte) 0xFF;
+				}
+			}
+		}
 		if (frame != null) {
 			try {
 				out.frame(frame);
@@ -258,9 +351,15 @@ public final class ClipRecorder {
 			}
 		}
 		this.framesWritten++;
-		Minecraft.getInstance().getWindow().setTitle(String.format("Rendering water %d/%d - %s left",
-			this.framesWritten, this.totalFrames, this.remaining()));
-		if (this.framesWritten % this.fps == 0) {
+		if (this.framesWritten % this.samples == 0) {
+			this.recentFrames.addLast(System.nanoTime());
+			while (this.recentFrames.size() > SPEED_WINDOW) {
+				this.recentFrames.removeFirst();
+			}
+		}
+		Minecraft.getInstance().getWindow().setTitle(String.format("Rendering water %d/%d - %s - %s left",
+			this.framesWritten / this.samples, this.totalFrames / this.samples, this.speed(), this.remaining()));
+		if (this.framesWritten % (this.fps * this.samples) == 0) {
 			this.logProgress();
 		}
 		if (this.framesWritten >= this.totalFrames) {
@@ -268,17 +367,44 @@ public final class ClipRecorder {
 		}
 	}
 
+	private double framesPerSecond() {
+		if (this.recentFrames.size() >= 2) {
+			double span = (this.recentFrames.getLast() - this.recentFrames.getFirst()) / 1.0e9;
+			if (span > 0.0) {
+				return (this.recentFrames.size() - 1) / span;
+			}
+		}
+		double elapsed = (System.nanoTime() - this.startedAtNanos) / 1.0e9;
+		return elapsed > 0.0 ? this.framesWritten / (double) this.samples / elapsed : 0.0;
+	}
+
+	private String speed() {
+		double perSecond = this.framesPerSecond();
+		if (perSecond >= 1.0) {
+			return String.format("%.1f frames/s", perSecond);
+		}
+		if (perSecond * 60.0 >= 1.0) {
+			return String.format("%.1f frames/min", perSecond * 60.0);
+		}
+		return String.format("%.1f frames/hour", perSecond * 3600.0);
+	}
+
 	private String remaining() {
-		double perFrame = (System.nanoTime() - this.startedAtNanos) / 1.0e9 / Math.max(1, this.framesWritten);
-		double left = perFrame * (this.totalFrames - this.framesWritten);
+		double perSecond = this.framesPerSecond();
+		if (perSecond <= 0.0) {
+			return "?";
+		}
+		double left = (this.totalFrames - this.framesWritten) / (double) this.samples / perSecond;
+		if (left >= 2.0 * 3600.0) {
+			return String.format("%.1fh", left / 3600.0);
+		}
 		return left >= 90.0 ? String.format("%.0fm", left / 60.0) : String.format("%.0fs", left);
 	}
 
 	private void logProgress() {
-		double perFrame = (System.nanoTime() - this.startedAtNanos) / 1.0e9 / Math.max(1, this.framesWritten);
-		RealisticWater.LOGGER.info("Clip {}/{} frames ({} of clip) - {} per frame, about {} left",
-			this.framesWritten, this.totalFrames, String.format("%.1fs", (double) this.framesWritten / this.fps),
-			String.format("%.2fs", perFrame), this.remaining());
+		RealisticWater.LOGGER.info("Clip {}/{} frames ({} of clip) - {}, about {} left",
+			this.framesWritten / this.samples, this.totalFrames / this.samples, String.format("%.1fs", this.framesWritten / this.stepRate()),
+			this.speed(), this.remaining());
 	}
 
 	private String finish() {
@@ -290,8 +416,9 @@ public final class ClipRecorder {
 		this.freeBuffersWhenIdle = true;
 		this.releaseBuffersIfIdle();
 		String message = String.format("Clip done: %d frames (%.2fs at %d fps) rendered in %.0fs -> %s%s",
-			this.totalFrames, (double) this.totalFrames / this.fps, this.fps, elapsed, this.target, note);
+			this.totalFrames / this.samples, this.totalFrames / this.stepRate(), this.fps, elapsed, this.target, note);
 		RealisticWater.LOGGER.info(message);
+		this.ended();
 		return message;
 	}
 
@@ -305,9 +432,20 @@ public final class ClipRecorder {
 		String note = this.closeSink();
 		this.freeBuffersWhenIdle = true;
 		this.releaseBuffersIfIdle();
-		String message = "Clip stopped after " + this.framesWritten + " frames (" + why + ") -> " + this.target + note;
+		String message = "Clip stopped after " + this.framesWritten / this.samples + " frames (" + why + ") -> " + this.target + note;
 		RealisticWater.LOGGER.info(message);
+		this.ended();
 		return message;
+	}
+
+	private void ended() {
+		this.accum = null;
+		this.samples = 1;
+		Runnable done = this.onDone;
+		this.onDone = null;
+		if (done != null) {
+			Minecraft.getInstance().execute(done);
+		}
 	}
 
 	private String closeSink() {
@@ -344,6 +482,9 @@ public final class ClipRecorder {
 		}
 		this.capturing = false;
 		this.unfreezeOnStop = false;
+		this.accum = null;
+		this.samples = 1;
+		this.onDone = null;
 		this.freeBuffersWhenIdle = true;
 		this.outstanding = 0;
 		this.releaseBuffersIfIdle();
@@ -352,13 +493,13 @@ public final class ClipRecorder {
 	public String statusLine() {
 		if (!this.capturing && this.sink == null) {
 			return "Not rendering. /water render <seconds> [fps] captures at a fixed step, so even a simulation that "
-				+ "runs at 2 fps comes out as a smooth clip - it just takes longer than real time.";
+				+ "runs at 2 fps comes out as a smooth clip - it just takes longer than real time. /water render start records "
+				+ "you playing, then renders it again at full replay quality.";
 		}
 		double elapsed = (System.nanoTime() - this.startedAtNanos) / 1.0e9;
-		return String.format("Rendering frame %d/%d (%.1fs of %.1fs of clip) - %.2fs per frame, about %.0fs left -> %s",
-			this.framesWritten, this.totalFrames, (double) this.framesWritten / this.fps, (double) this.totalFrames / this.fps,
-			elapsed / Math.max(1, this.framesWritten), elapsed / Math.max(1, this.framesWritten) * (this.totalFrames - this.framesWritten),
-			this.target);
+		return String.format("Rendering frame %d/%d (%.1fs of %.1fs of clip) - %s, about %s left (%.0f min so far) -> %s",
+			this.framesWritten / this.samples, this.totalFrames / this.samples, this.framesWritten / this.stepRate(), this.totalFrames / this.stepRate(),
+			this.speed(), this.remaining(), elapsed / 60.0, this.target);
 	}
 
 	static void say(String message) {
@@ -370,8 +511,50 @@ public final class ClipRecorder {
 		});
 	}
 
-	private static @Nullable String findFfmpeg() {
-		List<String> candidates = WaterSettings.ffmpeg.isEmpty() ? FFMPEG_CANDIDATES : List.of(WaterSettings.ffmpeg);
+	private static List<String> withWindowsInstalls() {
+		List<String> out = new java.util.ArrayList<>(FFMPEG_CANDIDATES);
+		if (!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win")) {
+			return out;
+		}
+		String home = System.getProperty("user.home");
+		String local = System.getenv("LOCALAPPDATA");
+		out.add(home + "\\scoop\\shims\\ffmpeg.exe");
+		out.add("C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe");
+		if (local != null) {
+			out.add(local + "\\Microsoft\\WinGet\\Links\\ffmpeg.exe");
+		}
+		List<Path> roots = new java.util.ArrayList<>(List.of(Path.of(home, "ffmpeg"), Path.of("C:\\ffmpeg"),
+			Path.of("C:\\Program Files\\ffmpeg"), Path.of(home, "Downloads")));
+		if (local != null) {
+			roots.add(Path.of(local, "Microsoft", "WinGet", "Packages"));
+		}
+		for (Path root : roots) {
+			if (!Files.isDirectory(root)) {
+				continue;
+			}
+			try (java.util.stream.Stream<Path> found = Files.find(root, 5,
+				(p, a) -> a.isRegularFile() && p.getFileName().toString().equalsIgnoreCase("ffmpeg.exe"))) {
+				found.limit(3).forEach(p -> out.add(p.toString()));
+			} catch (IOException | RuntimeException ignored) {
+			}
+		}
+		return out;
+	}
+
+	static @Nullable String findFfmpeg() {
+		String typed = WaterSettings.ffmpeg.trim();
+		if (typed.length() > 1 && typed.startsWith("\"") && typed.endsWith("\"")) {
+			typed = typed.substring(1, typed.length() - 1);
+		}
+		try {
+			if (!typed.isEmpty() && Files.isDirectory(Path.of(typed))) {
+				Path dir = Path.of(typed);
+				String exe = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win") ? "ffmpeg.exe" : "ffmpeg";
+				typed = Files.isRegularFile(dir.resolve(exe)) ? dir.resolve(exe).toString() : dir.resolve("bin").resolve(exe).toString();
+			}
+		} catch (RuntimeException ignored) {
+		}
+		List<String> candidates = typed.isEmpty() ? withWindowsInstalls() : List.of(typed);
 		for (String candidate : candidates) {
 			try {
 				Process p = new ProcessBuilder(candidate, "-version").redirectErrorStream(true).start();
@@ -414,8 +597,8 @@ public final class ClipRecorder {
 				"-framerate", String.valueOf(fps),
 				"-i", "-",
 				"-vf", "vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-				"-c:v", "libx264", "-preset", "medium", "-crf", "16",
-				"-pix_fmt", "yuv420p", "-movflags", "+faststart",
+				"-c:v", "libx264", "-preset", "medium", "-crf", "16", "-g", String.valueOf(Math.max(1, fps)),
+				"-pix_fmt", "yuv420p", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
 				output.toString());
 			pb.redirectErrorStream(true);
 			this.process = pb.start();
@@ -481,15 +664,11 @@ public final class ClipRecorder {
 	}
 
 	private static final class PngSink implements Sink {
-		private static final Runnable END = () -> {
-		};
-
 		private final Path dir;
 		private final int width;
 		private final int height;
 		private final int fps;
-		private final BlockingQueue<Runnable> queue = new ArrayBlockingQueue<>(QUEUE_DEPTH);
-		private final Thread writer;
+		private final java.util.concurrent.ThreadPoolExecutor pool;
 		private int written;
 
 		PngSink(Path dir, int width, int height, int fps) {
@@ -497,29 +676,26 @@ public final class ClipRecorder {
 			this.width = width;
 			this.height = height;
 			this.fps = fps;
-			this.writer = new Thread(this::pump, "realistic-water-png-writer");
-			this.writer.setDaemon(true);
-			this.writer.start();
-		}
-
-		private void pump() {
-			try {
-				while (true) {
-					Runnable task = this.queue.take();
-					if (task == END) {
-						return;
+			int threads = Math.max(2, Runtime.getRuntime().availableProcessors() - 2);
+			java.util.concurrent.atomic.AtomicInteger n = new java.util.concurrent.atomic.AtomicInteger();
+			this.pool = new java.util.concurrent.ThreadPoolExecutor(threads, threads, 30L, java.util.concurrent.TimeUnit.SECONDS,
+				new ArrayBlockingQueue<>(threads + QUEUE_DEPTH), r -> {
+					Thread t = new Thread(r, "realistic-water-png-writer-" + n.incrementAndGet());
+					t.setDaemon(true);
+					return t;
+				}, (task, executor) -> {
+					try {
+						executor.getQueue().put(task);
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
 					}
-					task.run();
-				}
-			} catch (InterruptedException e) {
-				Thread.currentThread().interrupt();
-			}
+				});
 		}
 
 		@Override
 		public void frame(byte[] rgba) throws InterruptedException {
 			int index = this.written++;
-			this.queue.put(() -> this.write(rgba, index));
+			this.pool.execute(() -> this.write(rgba, index));
 		}
 
 		private void write(byte[] rgba, int index) {
@@ -541,8 +717,8 @@ public final class ClipRecorder {
 
 		@Override
 		public String close() throws Exception {
-			this.queue.put(END);
-			this.writer.join(120_000L);
+			this.pool.shutdown();
+			this.pool.awaitTermination(10L, java.util.concurrent.TimeUnit.MINUTES);
 			Files.writeString(this.dir.resolve("encode.sh"), "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nffmpeg -framerate "
 				+ this.fps + " -i %06d.png -c:v libx264 -crf 16 -pix_fmt yuv420p clip.mp4\n");
 			return " - run encode.sh in that folder, or install ffmpeg and render again for an .mp4 directly";

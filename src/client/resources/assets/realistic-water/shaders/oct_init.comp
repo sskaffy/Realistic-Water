@@ -1,0 +1,41 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer Div { float div[]; };
+layout(std430, binding = 4) readonly buffer List { uint list[]; };
+layout(std430, binding = 5) writeonly buffer X { float x[]; };
+layout(std430, binding = 6) writeonly buffer R { float r[]; };
+layout(std430, binding = 7) writeonly buffer Z { float z[]; };
+layout(std430, binding = 8) writeonly buffer P { float p[]; };
+layout(std430, binding = 9) writeonly buffer Partials { float partials[]; };
+#include "octree_ops.glsl"
+#include "octree_cg.glsl"
+
+void main() {
+    int l;
+    ivec3 C;
+    int idx;
+    float rz = 0.0;
+    if (octLeaf(l, C, idx)) {
+        int s = 1 << l;
+        ivec3 f0 = octFine(l, C);
+        float b = 0.0;
+        for (int k = 0; k < s * s * s; k++) {
+            b += div[cellIndex(f0 + ivec3(k % s, (k / s) % s, k / (s * s)))];
+        }
+        float diag;
+        float off;
+        octStencil(l, C, diag, off);
+        float zz = diag > 0.0 ? b / diag : 0.0;
+        x[idx] = 0.0;
+        r[idx] = b;
+        z[idx] = zz;
+        p[idx] = zz;
+        rz = b * zz;
+    }
+    octPartial(rz);
+}

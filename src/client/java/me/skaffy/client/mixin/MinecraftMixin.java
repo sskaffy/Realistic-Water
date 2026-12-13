@@ -18,8 +18,21 @@ public class MinecraftMixin {
 		return ClipRecorder.get().gameClockMillis(realMillis);
 	}
 
+	@Inject(method = "pauseIfInactive", at = @At("HEAD"), cancellable = true)
+	private void realisticWater$noPauseWhileRendering(CallbackInfo ci) {
+		if (ClipRecorder.rendering()) {
+			ci.cancel();
+		}
+	}
+
+	@Inject(method = "renderFrame", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;update(Lnet/minecraft/client/DeltaTracker;)V"))
+	private void realisticWater$replayFrame(boolean advanceGameTime, CallbackInfo ci) {
+		me.skaffy.client.water.WaterReplay.get().beforeFrame((Minecraft) (Object) this);
+	}
+
 	@Inject(method = "renderFrame", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/GameRenderer;render()V", shift = At.Shift.AFTER))
 	private void realisticWater$captureClipFrame(boolean advanceGameTime, CallbackInfo ci) {
 		ClipRecorder.get().captureFrame((Minecraft) (Object) this, advanceGameTime);
+		me.skaffy.client.water.RenderOverlay.draw((Minecraft) (Object) this);
 	}
 }

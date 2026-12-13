@@ -48,13 +48,19 @@ public record WaterSyncPayload(long[] positions, byte[] amounts) implements Cust
 	}
 
 	public static final int FROZEN_BIT = 64;
+	public static final int ULTRA_BIT = 32;
 
 	public static BlockState stateFor(int amount) {
 		boolean frozen = (amount & FROZEN_BIT) != 0;
+		boolean ultra = (amount & ULTRA_BIT) != 0;
 		amount &= 15;
 		BlockState full = ModContent.REALISTIC_WATER_BLOCK.defaultBlockState().setValue(RealisticWaterBlock.INFINITE, false)
-			.setValue(RealisticWaterBlock.FROZEN, frozen);
+			.setValue(RealisticWaterBlock.FROZEN, frozen).setValue(RealisticWaterBlock.ULTRA, ultra);
 		return amount >= 8 ? full : full.setValue(LiquidBlock.LEVEL, 8 - Math.max(1, amount));
+	}
+
+	public static BlockState ultraSpring() {
+		return ModContent.REALISTIC_WATER_BLOCK.defaultBlockState().setValue(RealisticWaterBlock.INFINITE, true).setValue(RealisticWaterBlock.ULTRA, true);
 	}
 
 	private static final int SYNC_FLAGS = Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_SKIP_ON_PLACE;

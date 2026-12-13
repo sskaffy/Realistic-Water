@@ -1,0 +1,17 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer TileFlags { uint tileFlags[]; };
+layout(std430, binding = 2) buffer TileList { uint tiles[]; };
+#include "mg_tiles.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int t = int(GID_U);
+    if (t >= pc.a.x || tileFlags[t] == 0u) {
+        return;
+    }
+    uint k = atomicAdd(tiles[0], 1u);
+    tiles[TILE_LIST_START + k] = uint(t);
+}

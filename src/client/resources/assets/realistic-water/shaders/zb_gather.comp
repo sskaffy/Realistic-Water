@@ -78,13 +78,14 @@ void main() {
                 }
                 uint s = start[key];
                 for (uint j = 0u; j < n; j++) {
-                    vec3 d = SORTED_AT(s + j).pos.xyz * float(sub) - centre;
+                    Particle sp = SORTED_AT(s + j);
+                    vec3 d = sp.pos.xyz * float(sub) - centre;
                     float s2 = dot(d, d) * invR2;
                     if (s2 >= 1.0) {
                         continue;
                     }
                     float t = 1.0 - s2;
-                    float k = t * t * t;
+                    float k = t * t * t * ultraFallWeight(sp.vel.xyz) * particleMass(sp.pos.w);
                     sw += int(k * ZB_SCALE + 0.5);
                     sd += ivec3(round(k * d * ZB_SCALE));
                 }

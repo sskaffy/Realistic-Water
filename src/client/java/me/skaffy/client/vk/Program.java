@@ -55,6 +55,7 @@ public abstract class Program implements AutoCloseable {
 			throw new IllegalArgumentException(this.name + " expects " + this.types.length + " bindings, got " + descs.length);
 		}
 		VK10.vkCmdBindPipeline(cb, this.bindPoint, this.pipeline);
+		SplitSubmit.noteProgram(cb, this.name);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(descs.length, stack);
 			for (int i = 0; i < descs.length; i++) {

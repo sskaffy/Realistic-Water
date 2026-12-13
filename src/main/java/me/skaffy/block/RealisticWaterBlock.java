@@ -30,6 +30,7 @@ public class RealisticWaterBlock extends LiquidBlock {
 	public static final BooleanProperty INFINITE = BooleanProperty.create("infinite");
 	public static final EnumProperty<OceanOrigin> OCEAN = EnumProperty.create("ocean", OceanOrigin.class);
 	public static final BooleanProperty FROZEN = BooleanProperty.create("frozen");
+	public static final BooleanProperty ULTRA = BooleanProperty.create("ultra");
 	private static final VoxelShape[] ICE_SHAPES = new VoxelShape[9];
 
 	static {
@@ -40,7 +41,11 @@ public class RealisticWaterBlock extends LiquidBlock {
 
 	public RealisticWaterBlock(FlowingFluid fluid, Properties properties) {
 		super(fluid, properties);
-		this.registerDefaultState(this.defaultBlockState().setValue(INFINITE, false).setValue(OCEAN, OceanOrigin.NONE).setValue(FROZEN, false));
+		this.registerDefaultState(this.defaultBlockState().setValue(INFINITE, false).setValue(OCEAN, OceanOrigin.NONE).setValue(FROZEN, false).setValue(ULTRA, false));
+	}
+
+	public static boolean isUltra(BlockState state) {
+		return state.getBlock() == ModContent.REALISTIC_WATER_BLOCK && state.getValue(ULTRA);
 	}
 
 	public static boolean isFrozen(BlockState state) {
@@ -102,7 +107,7 @@ public class RealisticWaterBlock extends LiquidBlock {
 	@Override
 	protected void createBlockStateDefinition(final StateDefinition.Builder<Block, BlockState> builder) {
 		super.createBlockStateDefinition(builder);
-		builder.add(INFINITE, OCEAN, FROZEN);
+		builder.add(INFINITE, OCEAN, FROZEN, ULTRA);
 	}
 
 	@Override
@@ -116,6 +121,10 @@ public class RealisticWaterBlock extends LiquidBlock {
 			}
 			level.setBlock(pos, Blocks.AIR.defaultBlockState(), 11);
 			return new ItemStack(Items.WATER_BUCKET);
+		}
+		if (this == ModContent.REALISTIC_WATER_BLOCK && state.getValue(ULTRA) && state.getValue(LEVEL) == 0) {
+			level.setBlock(pos, Blocks.AIR.defaultBlockState(), 11);
+			return new ItemStack(state.getValue(INFINITE) ? ModContent.ULTRA_REALISTIC_WATER_BUCKET : ModContent.SMALL_ULTRA_REALISTIC_WATER_BUCKET);
 		}
 		if (this == ModContent.REALISTIC_WATER_BLOCK && state.getValue(LEVEL) == 0 && !state.getValue(INFINITE)) {
 			level.setBlock(pos, Blocks.AIR.defaultBlockState(), 11);

@@ -14,10 +14,12 @@ void main() {
     if (r2 > 1.0) {
         discard;
     }
-    vec3 n = vec3(vUV, sqrt(1.0 - r2));
+    vec2 along = vec2(sin(vData.w), cos(vData.w));
+    vec2 across = vec2(along.y, -along.x);
+    vec3 n = vec3(across * vUV.x + along * vUV.y, sqrt(1.0 - r2));
     vec3 pos = vCenter + n * vRadius;
     vec4 clip = G.proj * vec4(pos, 1.0);
     gl_FragDepth = clip.z / clip.w;
     outG = vec4(n, -pos.z);
-    outMat = vec4(G.matA.x, regionLightAt(relToSim((G.invView * vec4(vCenter, 1.0)).xyz)), G.oceanA.x > 0.1 ? 2.0 : 0.0);
+    outMat = vec4(G.matA.x + (ultraRegion() ? 0.23 : 0.0), regionLightAt(relToSim((G.invView * vec4(vCenter, 1.0)).xyz)), G.oceanA.x > 0.1 ? 2.0 : 0.0);
 }

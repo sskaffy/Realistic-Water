@@ -21,15 +21,23 @@ void main() {
         return;
     }
     Particle p = PARTS_AT(i);
-    if (p.pos.w < 0.0) {
+    if (p.pos.w < 0.0 || ultraFallWeight(p.vel.xyz) < 0.99) {
         return;
     }
     ivec3 fp = ivec3(floor(p.pos.xyz * float(G.fine.w)));
+    float maxD = 0.0;
     for (int k = 0; k < 27; k++) {
         ivec3 q = fp + ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
-        if (inFine(q) && DENS_AT(fineIndex(q)) > G.surf.w) {
-            return;
+        if (inFine(q)) {
+            maxD = max(maxD, DENS_AT(fineIndex(q)));
         }
     }
-    ids[atomicAdd(args[ARGS_DROPLET_INSTANCES], 1u)] = i;
+    float lo = G.surf.w;
+    float hi = max(G.surf.x, lo + 1e-3);
+    if (maxD > hi) {
+        return;
+    }
+    float shrink = smoothstep(lo, hi, maxD);
+    uint level = i < (1u << 29) ? min(uint(shrink * 7.0 + 0.5), 7u) : 0u;
+    ids[atomicAdd(args[ARGS_DROPLET_INSTANCES], 1u)] = i | (level << 29);
 }

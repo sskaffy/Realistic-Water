@@ -99,6 +99,16 @@ public class CustomLiquidBucketItem extends BucketItem {
 			level.destroyBlock(pos, true);
 		}
 		int slot = Math.max(PLACING.get(), 0);
+		CustomLiquid liquid = CustomLiquids.get(level, slot);
+		if (!this.infinite && liquid != null && liquid.is(me.skaffy.liquid.MaterialForm.GAS)) {
+			if (level instanceof ServerLevel server) {
+				me.skaffy.net.CustomGasPayload.release(server, slot, pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5,
+					liquid.get(me.skaffy.liquid.LiquidParam.GAS_AMOUNT));
+			}
+			level.playSound(user, pos, SoundEvents.BOTTLE_EMPTY, SoundSource.BLOCKS, 1.0F, 0.8F);
+			level.gameEvent(user, GameEvent.FLUID_PLACE, pos);
+			return true;
+		}
 		BlockState placed = this.infinite ? CustomLiquidBlock.springState(slot) : CustomLiquidBlock.stateFor(slot, 8);
 		if (!level.setBlock(pos, placed, 11)) {
 			return false;

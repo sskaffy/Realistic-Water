@@ -1,0 +1,38 @@
+#version 450
+
+#include "common.glsl"
+#include "omg.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer MgType { uint mgType[]; };
+layout(std430, binding = 2) readonly buffer MgB { float mgB[]; };
+layout(std430, binding = 3) buffer MgX { float mgX[]; };
+#include "omg_ops.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int k = pc.a.x;
+    int t = int(GID_U);
+    if (t >= omgCells(k)) {
+        return;
+    }
+    ivec3 C = omgCoord(k, t);
+    int i = omgIndex(k, C);
+    if (((C.x + C.y + C.z) & 1) != pc.a.y) {
+        if (pc.a.z != 0) {
+            mgX[i] = 0.0;
+        }
+        return;
+    }
+    if (mgType[i] != OMG_WATER) {
+        mgX[i] = 0.0;
+        return;
+    }
+    float count;
+    float nsum;
+    omgStencil(k, C, count, nsum);
+    if (pc.a.z != 0) {
+        nsum = 0.0;
+    }
+    float c = float(1 << k);
+    mgX[i] = count > 0.0 ? (mgB[i] / c + nsum) / count : 0.0;
+}

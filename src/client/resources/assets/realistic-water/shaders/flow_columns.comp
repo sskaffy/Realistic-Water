@@ -1,0 +1,148 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) readonly buffer Count { int cellCount[]; };
+layout(std430, binding = 2) readonly buffer Static { uint staticSolid[]; };
+layout(std430, binding = 3) readonly buffer Vel { float vel[]; };
+layout(std430, binding = 4) readonly buffer WwCount { int wwCount[]; };
+layout(std430, binding = 5) writeonly buffer Columns { vec4 columns[]; };
+#define REGION_LIGHT_BINDING 6
+#include "region_light.glsl"
+
+bool solid(ivec3 c) {
+    return inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
+
+bool opaque(ivec3 c) {
+    if (!solid(c)) {
+        return false;
+    }
+    int res = max(int(G.camGrid.w + 0.5), 1);
+    ivec3 n = max(G.dims.xyz / res, ivec3(1));
+    ivec3 b = c / res;
+    if (any(lessThan(b, ivec3(0))) || any(greaterThanEqual(b, n))) {
+        return true;
+    }
+    return (regionLight[b.x + n.x * (b.y + n.y * b.z)] & 0x100u) != 0u;
+}
+
+float fillAt(ivec3 c) {
+    return inBox(c) ? float(cellCount[cellIndex(c)]) / max(G.simA.y, 1.0) : 0.0;
+}
+
+float fillWide(ivec3 c) {
+    float sum = 0.0;
+    float n = 0.0;
+    for (int dz = -1; dz <= 1; dz++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            ivec3 q = c + ivec3(dx, 0, dz);
+            if (!inBox(q) || solid(q)) {
+                continue;
+            }
+            float w = dx == 0 && dz == 0 ? 2.0 : 1.0;
+            sum += w * fillAt(q);
+            n += w;
+        }
+    }
+    return n > 0.0 ? sum / n : 0.0;
+}
+
+float vyAt(ivec3 c) {
+    return 0.5 * (vel[faceIndex(1, c)] + vel[faceIndex(1, c + ivec3(0, 1, 0))]);
+}
+
+void main() {
+    ivec3 bd = G.boxMax.xyz - G.boxMin.xyz;
+    int t = int(GID_U);
+    if (t >= bd.x * bd.z) {
+        return;
+    }
+    ivec2 xz = G.boxMin.xz + ivec2(t % bd.x, t / bd.x);
+    float res = G.camGrid.w;
+    float h = G.domainOrigin.w;
+    float falling = 3.0 * res;
+    int floorY = G.boxMin.y;
+    int runStart = -1;
+    float volume = 0.0;
+    int bestStart = -1;
+    int bestEnd = -1;
+    float bestVolume = 0.0;
+    for (int y = G.boxMin.y; y <= G.boxMax.y; y++) {
+        ivec3 c = ivec3(xz.x, y, xz.y);
+        bool inside = y < G.boxMax.y;
+        bool blockHere = inside && solid(c);
+        float f = inside && !blockHere ? fillAt(c) : 0.0;
+        bool calm = inside && !blockHere && (abs(vyAt(c)) < falling || f > 0.08 && fillWide(c) >= 0.7);
+        bool wet = f > 0.08 && calm;
+        if (runStart >= 0 && wet) {
+            volume += min(f, 1.0);
+            continue;
+        }
+        if (runStart >= 0) {
+            if (volume >= 0.25) {
+                bestStart = runStart;
+                bestEnd = y - 1;
+                bestVolume = volume;
+            }
+            runStart = -1;
+        }
+        if (blockHere) {
+            floorY = y + 1;
+            continue;
+        }
+        if (y == floorY && wet) {
+            runStart = y;
+            volume = min(f, 1.0);
+        }
+    }
+    uint o = uint(t) * 2u;
+    if (bestStart < 0) {
+        columns[o] = vec4(-1.0, 0.0, 0.0, 0.0);
+        columns[o + 1u] = vec4(0.0);
+        return;
+    }
+
+    float ref = 0.0;
+    float refN = 0.0;
+    for (int y = bestEnd - 2; y >= max(bestStart, bestEnd - 7); y--) {
+        ref += fillWide(ivec3(xz.x, y, xz.y));
+        refN += 1.0;
+    }
+    ref = refN >= 2.0 ? clamp(ref / refN, 0.5, 1.5) : 1.0;
+
+    float best = float(bestStart) + bestVolume / ref;
+    float above = fillWide(ivec3(xz.x, bestEnd + 1, xz.y)) / ref;
+    for (int y = bestEnd; y >= bestStart; y--) {
+        float g = fillWide(ivec3(xz.x, y, xz.y)) / ref;
+        if (g >= 0.5) {
+            float up = min(above, 0.5);
+            best = float(y) + 0.5 + clamp((g - 0.5) / max(g - up, 1e-3), 0.0, 1.0);
+            break;
+        }
+        above = g;
+    }
+    best = max(best, float(bestStart) + 0.05);
+    float bestFloor = float(bestStart);
+    int bestTop = int(ceil(best));
+
+    ivec3 s = ivec3(xz.x, clamp(bestTop - 1, G.boxMin.y, G.boxMax.y - 1), xz.y);
+    vec2 v = 0.5 * vec2(vel[faceIndex(0, s)] + vel[faceIndex(0, s + ivec3(1, 0, 0))], vel[faceIndex(2, s)] + vel[faceIndex(2, s + ivec3(0, 0, 1))]) * h;
+    float sky = regionLightAt(vec3(s) + vec3(0.5, 1.0, 0.5)).y;
+    float foam = 0.0;
+    for (int k = 0; k < 2; k++) {
+        ivec3 q = s - ivec3(0, k, 0);
+        if (inBox(q)) {
+            foam += float(wwCount[cellIndex(q)]);
+        }
+    }
+    const ivec3 SIDES[4] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+    float blocked = 0.0;
+    for (int k = 0; k < 4; k++) {
+        if (opaque(s + SIDES[k]) || opaque(s + SIDES[k] - ivec3(0, 1, 0))) {
+            blocked += float(1 << k);
+        }
+    }
+    columns[o] = vec4(best, (best - bestFloor) * h, v);
+    columns[o + 1u] = vec4(bestFloor, smoothstep(0.3, 0.9, sky), clamp(foam / 10.0, 0.0, 1.0), blocked);
+}

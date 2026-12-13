@@ -90,17 +90,12 @@ public final class WaterRegion implements AutoCloseable {
 			return new int[]{nx, ny, nz};
 		}
 
-		int[] lattice(int res) {
+		int[] lattice(int res, int perAxis) {
 			return new int[]{
-				Math.max(1, (int) Math.round((this.maxX - this.minX) * res * 2.0)),
-				Math.max(1, (int) Math.round((this.maxY - this.minY) * res * 2.0)),
-				Math.max(1, (int) Math.round((this.maxZ - this.minZ) * res * 2.0))
+				Math.max(1, (int) Math.round((this.maxX - this.minX) * res * perAxis)),
+				Math.max(1, (int) Math.round((this.maxY - this.minY) * res * perAxis)),
+				Math.max(1, (int) Math.round((this.maxZ - this.minZ) * res * perAxis))
 			};
-		}
-
-		int count(int res) {
-			int[] n = this.lattice(res);
-			return n[0] * n[1] * n[2];
 		}
 
 		int[] cells(int res) {
@@ -148,14 +143,14 @@ public final class WaterRegion implements AutoCloseable {
 			programs = new ComputeProgram[]{
 				new ComputeProgram("args.comp", U, S, S),
 				new ComputeProgram("emit.comp", U, S, S, S, S, S),
-				new ComputeProgram("clear_box.comp", U, S, S, S, S, S, S),
+				new ComputeProgram("clear_box.comp", U, S, S, S, S, S, S, S),
 				new ComputeProgram("p2g.comp", p2gTile(9), U, S, S, S, S, S, S, S, S),
-				new ComputeProgram("classify.comp", U, S, S, S, S),
-				new ComputeProgram("faces.comp", U, S, S, S, S, S, S),
-				new ComputeProgram("divergence.comp", U, S, S, S, S, S),
-				new ComputeProgram("project.comp", U, S, S, S, S),
-				new ComputeProgram("extrapolate.comp", U, S, S, S),
-				new ComputeProgram("potential.comp", U, S, S, S, S),
+				new ComputeProgram("classify.comp", U, S, S, S, S, S),
+				new ComputeProgram("faces.comp", U, S, S, S, S, S, S, S),
+				new ComputeProgram("divergence.comp", U, S, S, S, S, S, S),
+				new ComputeProgram("project.comp", U, S, S, S, S, S),
+				new ComputeProgram("extrapolate.comp", U, S, S, S, S),
+				new ComputeProgram("potential.comp", U, S, S, S, S, S),
 				new ComputeProgram("g2p.comp", U, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S),
 				new ComputeProgram("ww_update.comp", U, S, S, S, S, S, S, S, S),
 				new ComputeProgram("inflow.comp", U, S, S, S, S, S),
@@ -169,7 +164,7 @@ public final class WaterRegion implements AutoCloseable {
 				new ComputeProgram("mpm_grid.comp", U, S, S),
 				new ComputeProgram("mpm_g2p.comp", U, S, S, S, S, S, S, S),
 				new ComputeProgram("blockfill.comp", Map.of("MPM", "1"), U, S, S, S, S),
-				new ComputeProgram("viscosity.comp", U, S, S, S, S),
+				new ComputeProgram("viscosity.comp", U, S, S, S, S, S),
 				new ComputeProgram("blast.comp", U, S, S, S),
 				new ComputeProgram("blast.comp", Map.of("MPM", "1"), U, S, S, S, S),
 				new ComputeProgram("leaf_clear.comp", U, S, S),
@@ -186,7 +181,14 @@ public final class WaterRegion implements AutoCloseable {
 				new ComputeProgram("ocean_fill.comp", U, S, S, S, S, S, S),
 				new ComputeProgram("ocean_height.comp", U, S, S, S, S, S),
 				new ComputeProgram("leaf_tally.comp", U, S, S, S),
-				new ComputeProgram("leaf_expire.comp", U, S, S, S)
+				new ComputeProgram("leaf_expire.comp", U, S, S, S),
+				new ComputeProgram("vorticity.comp", U, S, S, S, S),
+				new ComputeProgram("caustics.comp", U, S, S, S),
+				new ComputeProgram("ultra_lips.comp", U, S, S, S, S, S),
+				new ComputeProgram("sim_tiles_mark.comp", U, S, S, S, S),
+				new ComputeProgram("sim_tiles_build.comp", U, S, S, S),
+				new ComputeProgram("sim_tiles_args.comp", U, S),
+				new ComputeProgram("sim_tiles_reset.comp", U, S, S, S, S, S, S, S, S)
 			};
 		}
 		return programs;
@@ -211,6 +213,7 @@ public final class WaterRegion implements AutoCloseable {
 			programs = null;
 		}
 		PressureSolver.closePrograms();
+		OctreeSolver.closePrograms();
 		SurfaceMesher.closePrograms();
 	}
 
@@ -228,11 +231,86 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	float shaderId() {
-		return this.material.shaderId() + Math.max(this.liquidSlot, 0);
+		return this.material.shaderId() + (this.material == Material.CUSTOM ? Math.max(this.liquidSlot, 0) : 0);
 	}
 
 	boolean sameLiquid(WaterRegion other) {
-		return this.material == other.material && this.liquidSlot == other.liquidSlot;
+		return this.material == other.material && this.liquidSlot == other.liquidSlot && this.ultra == other.ultra;
+	}
+
+	final boolean ultra;
+	final int perAxis;
+	@Nullable VkBuf curl;
+
+	int particlesPerCell() {
+		return this.perAxis * this.perAxis * this.perAxis;
+	}
+
+	float particleScale() {
+		return 2.0F / this.perAxis;
+	}
+	@Nullable VkBuf lips;
+	static final int MAX_LIPS = 16384;
+	static final int SHEET_VERTICES = 16 * 6;
+
+	@Nullable VkBuf flowParts;
+	@Nullable VkBuf flowArgs;
+	@Nullable VkBuf flowColumns;
+	@Nullable VkBuf flowColumnsRaw;
+
+	boolean prepareFlow() {
+		int[] b = this.box;
+		if (!this.ultra || !this.initialized || !this.hasWindow || b == null || this.vel == null || this.cellCount == null) {
+			return false;
+		}
+		long parts = (long) this.fluidCapacity * 96L;
+		if (this.flowParts == null || this.flowParts.size < parts) {
+			if (this.flowParts != null) {
+				Vk.destroyLater(this.flowParts);
+			}
+			this.flowParts = VkBuf.device(parts, 0);
+		}
+		if (this.flowArgs == null) {
+			this.flowArgs = VkBuf.device(16L, VkBuf.INDIRECT);
+		}
+		long cols = Math.max((long) (b[3] - b[0]) * (b[5] - b[2]) * 32L, 4096L);
+		if (this.flowColumns == null || this.flowColumns.size < cols) {
+			if (this.flowColumns != null) {
+				Vk.destroyLater(this.flowColumns);
+				Vk.destroyLater(this.flowColumnsRaw);
+			}
+			this.flowColumns = VkBuf.device(cols * 2L, 0);
+			this.flowColumnsRaw = VkBuf.device(cols * 2L, 0);
+			this.flowHistoryBox = null;
+		}
+		return true;
+	}
+
+	private int @Nullable [] flowHistoryBox;
+
+	boolean takeFlowHistoryReset() {
+		int[] b = this.box;
+		boolean reset = b == null || this.flowHistoryBox == null || !java.util.Arrays.equals(this.flowHistoryBox, b);
+		this.flowHistoryBox = b != null ? b.clone() : null;
+		return reset;
+	}
+
+	boolean recordLips(VkCommandBuffer cb, Desc ubo) {
+		int[] b = this.box;
+		if (!this.ultra || !this.initialized || !this.hasWindow || b == null || this.vel == null || this.cellFlags == null) {
+			return false;
+		}
+		if (this.lips == null) {
+			this.lips = VkBuf.device(16L + MAX_LIPS * 48L, VkBuf.INDIRECT);
+		}
+		this.lips.fill(cb, 0L, 4L, SHEET_VERTICES);
+		this.lips.fill(cb, 4L, 12L, 0);
+		Vk.barrier(cb);
+		ComputeProgram p = programs()[43];
+		p.bind(cb, ubo, Desc.ssbo(this.cellFlags), Desc.ssbo(this.staticSolid), Desc.ssbo(this.vel), Desc.ssbo(this.cellCount), Desc.ssbo(this.lips));
+		p.push(cb, MAX_LIPS);
+		p.dispatch(cb, ComputeProgram.groups(boxCells(b), 256), 1, 1);
+		return true;
 	}
 
 	int ox;
@@ -272,10 +350,16 @@ public final class WaterRegion implements AutoCloseable {
 	@Nullable VkBuf surfaceParticles;
 	@Nullable VkBuf dropletIds;
 	private @Nullable VkBuf leafRank;
-	PressureSolver solver;
+	@Nullable PressureSolver solver;
+	@Nullable OctreeSolver octree;
+	boolean usesOctree() {
+		return this.ultra && this.ocean == null && WaterSettings.ultraOctree;
+	}
+
+	private boolean octreeMerged;
 	SurfaceMesher mesher;
 	private boolean freshGrid;
-	private int[] solidMirror = new int[0];
+	private byte[] solidMirror = new byte[0];
 	private boolean solidsFullUpload;
 	private final List<int[]> solidPatches = new ArrayList<>();
 	private final LongOpenHashSet dirtyChunks = new LongOpenHashSet();
@@ -309,6 +393,10 @@ public final class WaterRegion implements AutoCloseable {
 	int @Nullable [] box;
 	int @Nullable [] boxWorld;
 	private int @Nullable [] particleBoxWorld;
+
+	int @Nullable [] particleBox() {
+		return this.particleBoxWorld;
+	}
 	private int @Nullable [] recentEmitWorld;
 	private int recentEmitExpiry;
 	int idleFrames;
@@ -410,10 +498,16 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	WaterRegion(int id, int res, Material material, int liquidSlot) {
+		this(id, res, material, liquidSlot, false);
+	}
+
+	WaterRegion(int id, int res, Material material, int liquidSlot, boolean ultra) {
 		this.id = id;
 		this.res = res;
 		this.material = material;
-		this.liquidSlot = material == Material.CUSTOM ? liquidSlot : -1;
+		this.ultra = ultra && material == Material.WATER;
+		this.perAxis = this.ultra ? Math.clamp(WaterSettings.ultraParticlesPerSide, 2, 4) : 2;
+		this.liquidSlot = material.isCustom() ? liquidSlot : -1;
 		for (int i = 0; i < 2; i++) {
 			this.particles[i] = me.skaffy.client.vk.SplitBuf.device(this.fluidCapacity, PARTICLE_BYTES);
 			this.whitewater[i] = me.skaffy.client.vk.SplitBuf.device(this.wwCapacity, PARTICLE_BYTES);
@@ -751,11 +845,26 @@ public final class WaterRegion implements AutoCloseable {
 		if (b == null) {
 			return null;
 		}
+		float ahead = this.speedMarginSeconds();
 		for (int a = 0; a < 3; a++) {
-			b[a] -= WaterSettings.boxMargin + (int) Math.ceil(this.lastDirSpeed[a] * 0.12F);
-			b[3 + a] += WaterSettings.boxMargin + (int) Math.ceil(this.lastDirSpeed[3 + a] * 0.12F);
+			b[a] -= WaterSettings.boxMargin + (int) Math.ceil(this.lastDirSpeed[a] * ahead);
+			b[3 + a] += WaterSettings.boxMargin + (int) Math.ceil(this.lastDirSpeed[3 + a] * ahead);
 		}
 		return b;
+	}
+
+	private boolean replayWindow() {
+		return WaterReplay.get().driving() && this.ocean == null;
+	}
+
+	private float speedMarginSeconds() {
+		if (this.replayWindow()) {
+			Float dt = ClipRecorder.get().fixedDt();
+			if (dt != null) {
+				return Math.clamp(6.0F * dt, 0.005F, 0.12F);
+			}
+		}
+		return 0.12F;
 	}
 
 	private void clearSpeeds(VkCommandBuffer cb) {
@@ -775,7 +884,8 @@ public final class WaterRegion implements AutoCloseable {
 			&& boxWorld[3] <= this.originCellX() + this.nx && boxWorld[4] <= this.originCellY() + this.ny && boxWorld[5] <= this.originCellZ() + this.nz;
 		int[] wanted = this.windowFor(boxWorld, WINDOW_FULL);
 		long wantedVolume = (long) wanted[3] * wanted[4] * wanted[5];
-		if (fits && (long) this.sx * this.sy * this.sz > 2L * wantedVolume) {
+		double oversize = WaterReplay.get().driving() && this.ocean == null ? REPLAY_OVERSIZE : 2.0;
+		if (fits && (long) this.sx * this.sy * this.sz > oversize * wantedVolume) {
 			this.oversizeFrames++;
 		} else {
 			this.oversizeFrames = 0;
@@ -789,13 +899,16 @@ public final class WaterRegion implements AutoCloseable {
 		if (!fits && !this.gridMissing && this.hasWindow && this.ocean == null
 			&& wanted[3] <= this.sx && wanted[4] <= this.sy && wanted[5] <= this.sz) {
 			int[] oldWindow = {this.ox, this.oy, this.oz, this.sx, this.sy, this.sz};
-			int[] oldMirror = this.solidMirror;
+			byte[] oldMirror = this.solidMirror;
 			this.setWindow(new int[]{
 				wanted[0] - (this.sx - wanted[3]) / 2, wanted[1] - (this.sy - wanted[4]) / 2, wanted[2] - (this.sz - wanted[5]) / 2,
 				this.sx, this.sy, this.sz
 			});
 			this.freshGrid = true;
 			this.oversizeFrames = 0;
+			if (this.sparse != null) {
+				this.sparse.moved();
+			}
 			this.rebuildSolids(level, solids, oldMirror, oldWindow);
 		} else if (!fits || this.oversizeFrames > 120) {
 			if (!this.reallocate(level, solids, boxWorld)) {
@@ -829,8 +942,12 @@ public final class WaterRegion implements AutoCloseable {
 		int mode = WINDOW_FULL;
 		int sub = wanted;
 		int @Nullable [] oldWindow = this.hasWindow ? new int[]{this.ox, this.oy, this.oz, this.sx, this.sy, this.sz} : null;
-		int[] oldMirror = this.solidMirror;
+		byte[] oldMirror = this.solidMirror;
 		boolean sizeLimit = false;
+		if (WaterReplay.get().driving() && this.hasWindow) {
+			this.releaseGrid();
+			Vk.flushDeferredNow();
+		}
 		while (true) {
 			this.setWindow(this.windowFor(boxWorld, mode));
 			String failure;
@@ -839,17 +956,21 @@ public final class WaterRegion implements AutoCloseable {
 				break;
 			} catch (VkOutOfMemory | OutOfMemoryError e) {
 				this.releaseGrid();
+				if (WaterReplay.get().driving()) {
+					Vk.flushDeferredNow();
+				}
 				failure = e.getMessage();
-				sizeLimit |= e instanceof VkOutOfMemory oom && oom.tooLarge;
+				sizeLimit = e instanceof VkOutOfMemory oom && oom.tooLarge;
 			}
 			if (mode < WINDOW_TIGHT) {
 				mode++;
-			} else if (sub > 1) {
+			} else if (sub > 1 && !WaterReplay.get().driving()) {
 				sub--;
 			} else {
 				this.gridMissing = true;
-				this.gridRetryFrame = frameNow() + GRID_RETRY_FRAMES;
-				this.solidMirror = new int[0];
+				this.gridTooLarge = sizeLimit;
+				this.gridRetryFrame = frameNow() + (WaterReplay.get().driving() ? 10 : GRID_RETRY_FRAMES);
+				this.solidMirror = new byte[0];
 				this.memoryWarning = sizeLimit
 					? "Realistic Water: a " + this.material.label() + " area of " + this.sx + "x" + this.sy + "x" + this.sz + " blocks is bigger than your"
 						+ " graphics driver allows in one GPU buffer (" + Vk.maxBufferBytes() / (1024L * 1024L) + " MiB each, however much VRAM is free),"
@@ -857,7 +978,14 @@ public final class WaterRegion implements AutoCloseable {
 					: "Realistic Water: a " + this.material.label() + " area of " + this.sx + "x" + this.sy + "x" + this.sz
 						+ " blocks needs more GPU memory than is free (VRAM and the system RAM it spills into), so it is paused."
 						+ " Lower the resolution or the surface subdivision.";
-				me.skaffy.RealisticWater.LOGGER.warn("{} ({})", this.memoryWarning, failure);
+				long now = System.nanoTime();
+				if (now - lastMemoryLog > 10_000_000_000L) {
+					lastMemoryLog = now;
+					me.skaffy.RealisticWater.LOGGER.warn("{} ({})", this.memoryWarning, failure);
+				}
+				if (WaterReplay.get().driving()) {
+					this.memoryWarning = null;
+				}
 				return false;
 			}
 		}
@@ -879,10 +1007,13 @@ public final class WaterRegion implements AutoCloseable {
 	static final int WINDOW_NO_LOOKAHEAD = 1;
 	static final int WINDOW_TIGHT = 2;
 	private static final double LOOKAHEAD_MAX_GROWTH = 1.5;
+	private static final double REPLAY_LOOKAHEAD_MAX_GROWTH = 1.2;
+	private static final double REPLAY_OVERSIZE = 1.4;
 	private static final int LOOKAHEAD_GROW_FRAMES = 30;
 
 	private int[] windowFor(int[] boxWorld, int mode) {
-		boolean tight = mode == WINDOW_TIGHT;
+		boolean replay = WaterReplay.get().driving() && this.ocean == null;
+		boolean tight = mode == WINDOW_TIGHT || replay;
 		int[] lo = new int[3];
 		int[] hi = new int[3];
 		float[] ahead = new float[6];
@@ -905,7 +1036,7 @@ public final class WaterRegion implements AutoCloseable {
 			for (int a = 0; a < 3; a++) {
 				v *= hi[a] - lo[a] + Math.ceil(f * ahead[a]) + Math.ceil(f * ahead[3 + a]);
 			}
-			if (v <= LOOKAHEAD_MAX_GROWTH * base) {
+			if (v <= (replay ? REPLAY_LOOKAHEAD_MAX_GROWTH : LOOKAHEAD_MAX_GROWTH) * base) {
 				break;
 			}
 			f *= 0.75F;
@@ -928,7 +1059,8 @@ public final class WaterRegion implements AutoCloseable {
 		if (frameNow() - this.growFrame[side] > LOOKAHEAD_GROW_FRAMES) {
 			return 0;
 		}
-		float blocks = this.lastDirSpeed[side] / this.res * WaterSettings.windowLookahead;
+		float seconds = this.replayWindow() ? Math.min(WaterSettings.windowLookahead, 4.0F * this.speedMarginSeconds()) : WaterSettings.windowLookahead;
+		float blocks = this.lastDirSpeed[side] / this.res * seconds;
 		return Float.isFinite(blocks) && blocks >= 0.5F ? (int) Math.ceil(blocks) : 0;
 	}
 
@@ -967,15 +1099,78 @@ public final class WaterRegion implements AutoCloseable {
 		return this.gridMissing;
 	}
 
+	void solidsDirty(int lo, int hi) {
+		this.solidRangeLo = Math.min(this.solidRangeLo, Math.max(lo, 0));
+		this.solidRangeHi = Math.max(this.solidRangeHi, Math.min(hi, this.numCells));
+	}
+
+	String memoryReport() {
+		long mib = 1024L * 1024L;
+		long particles = 2L * this.fluidCapacity * PARTICLE_BYTES;
+		long whitewater = 2L * this.wwCapacity * PARTICLE_BYTES;
+		long grid = 0L;
+		long mesh = 0L;
+		if (this.hasWindow && !this.gridMissing) {
+			grid = this.numFaces * (8L + 16L) + (long) this.numCells * (4L * 9 + 8L + (this.ultra ? 16L : 0L));
+			if (this.mesher != null) {
+				long sub = this.mesher.subdivision;
+				mesh = (long) this.numCells * sub * sub * sub * 16L + (this.mesher.vertexCapacity + (long) this.mesher.quadCapacity) * 16L;
+			}
+		}
+		String sparseNote = this.sparse != null
+			? String.format(", sparse: %d of %d MiB of grid has memory", this.sparse.residentBytes() / mib, this.sparse.reservedBytes() / mib) : "";
+		return String.format("%s%s %dx%dx%d blocks at %d cells/block (%.1fM cells): particles %d/%d (%d MiB), grid %d MiB, surface %d MiB, spray %d MiB%s%s",
+			this.ultra ? "Ultra " : "", this.material.label(), this.sx, this.sy, this.sz, this.res, this.numCells / 1.0e6,
+			this.lastFluidCount, this.fluidCapacity, particles / mib, grid / mib, mesh / mib, whitewater / mib, sparseNote,
+			this.gridMissing ? " (paused: no memory)" : "");
+	}
+
+	boolean hasGrid() {
+		return this.hasWindow && !this.gridMissing;
+	}
+
+	String describeGrid() {
+		String fine = this.mesher != null
+			? String.format(", fine %dx%dx%d (sub %d), vertex cap %d", this.nx * this.mesher.subdivision, this.ny * this.mesher.subdivision,
+				this.nz * this.mesher.subdivision, this.mesher.subdivision, this.mesher.vertexCapacity) : "";
+		int[] b = this.box;
+		String box = "";
+		if (b != null) {
+			long cells = (long) (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2]);
+			double water = this.lastFluidCount / (double) Math.max(1, this.particlesPerCell()) / Math.max(1L, cells);
+			box = String.format(", box %dx%dx%d cells (%.1fM), water fills ~%.0f%% of it", b[3] - b[0], b[4] - b[1], b[5] - b[2], cells / 1.0e6,
+				100.0 * water);
+		}
+		long shared = this.scratchSavedBytes() >> 20;
+		return String.format("#%d %s%s grid %dx%dx%d cells (%.1fM, %.1fM faces, res %d)%s, particles %d/%d, spray %d/%d%s%s", this.id,
+			this.ultra ? "Ultra " : "", this.material.label(), this.nx, this.ny, this.nz, this.numCells / 1.0e6, this.numFaces / 1.0e6, this.res,
+			box, this.lastFluidCount, this.fluidCapacity, this.lastWhitewaterCount, this.wwCapacity, fine,
+			shared > 0 ? String.format(", %d MiB of step scratch shared with the surface builder", shared) : "");
+	}
+
+	boolean waitingForMemory() {
+		return this.gridMissing && (!this.gridTooLarge || WaterReplay.get().driving());
+	}
+
 	private static int frameNow() {
 		return (int) Vk.frame();
 	}
 
 	private static final int GRID_RETRY_FRAMES = 600;
 	private boolean gridMissing;
+	@Nullable SparseGrid sparse;
+	private boolean gridTooLarge;
+	private static long lastMemoryLog;
 	private int gridRetryFrame;
 	private @Nullable String memoryWarning;
 	private boolean memoryWarned;
+
+	private me.skaffy.client.vk.@Nullable ScratchArena scratch;
+	private long @Nullable [] solverMark;
+
+	long scratchSavedBytes() {
+		return this.scratch != null ? this.scratch.savedBytes() : 0L;
+	}
 
 	private void allocateGrid(int subdivision) {
 		this.releaseGrid();
@@ -988,27 +1183,44 @@ public final class WaterRegion implements AutoCloseable {
 		this.numV = this.nx * (this.ny + 1) * this.nz;
 		this.numW = this.nx * this.ny * (this.nz + 1);
 		this.numFaces = this.numU + this.numV + this.numW;
-		this.cellCount = VkBuf.device(this.numCells * 4L, 0);
-		this.cellFlags = VkBuf.device(this.numCells * 4L, 0);
-		this.staticSolid = VkBuf.device(this.numCells * 4L, 0);
+		me.skaffy.client.vk.SplitSubmit.gridChanged();
+		SparseGrid sg = SparseGrid.wanted(this) && !this.material.isParticleOnly() ? new SparseGrid(this.nx, this.ny, this.nz) : null;
+		this.sparse = sg;
+		sg = this.sparse;
+		this.mesher = new SurfaceMesher(this.nx, this.ny, this.nz, subdivision, sg);
+		this.mesher.radiusScale = this.particleScale();
+		this.scratch = sg == null && !this.material.isGranular() && !this.material.isParticleOnly()
+			? new me.skaffy.client.vk.ScratchArena(this.mesher.scratchParents()) : null;
+		this.cellCount = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+		this.cellFlags = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+		this.staticSolid = sg != null ? sg.cells(4L, true) : VkBuf.device(this.numCells * 4L, 0);
 		if (this.material.isGranular()) {
 			this.mpmGrid = VkBuf.device(this.numCells * 16L, 0);
 		} else if (!this.material.isParticleOnly()) {
-			this.accum = me.skaffy.client.vk.SplitBuf.device(2L * this.numFaces, 4);
-			this.vel = VkBuf.device(this.numFaces * 4L, 0);
-			this.velOld = VkBuf.device(this.numFaces * 4L, 0);
-			this.valid0 = VkBuf.device(this.numFaces * 4L, 0);
-			this.valid1 = VkBuf.device(this.numFaces * 4L, 0);
-			this.cellDens = VkBuf.device(this.numCells * 4L, 0);
-			this.pressure = VkBuf.device(this.numCells * 4L, 0);
-			this.divergence = VkBuf.device(this.numCells * 4L, 0);
-			this.potential = VkBuf.device(this.numCells * 8L, 0);
-			this.cellHeat = VkBuf.device(this.numCells * 4L, 0);
-			this.wwCount[0] = VkBuf.device(this.numCells * 4L, 0);
-			this.wwCount[1] = VkBuf.device(this.numCells * 4L, 0);
-			this.solver = new PressureSolver(this.nx, this.ny, this.nz);
+			this.accum = sg != null ? sg.facesSplit(2) : me.skaffy.client.vk.SplitBuf.device(2L * this.numFaces, 4);
+			this.vel = sg != null ? sg.faces(1) : VkBuf.device(this.numFaces * 4L, 0);
+			this.velOld = sg != null ? sg.faces(1) : VkBuf.device(this.numFaces * 4L, 0);
+			this.valid0 = sg != null ? sg.faces(1) : this.scratch != null ? this.scratch.takeOrDevice(this.numFaces * 4L) : VkBuf.device(this.numFaces * 4L, 0);
+			this.valid1 = sg != null ? sg.faces(1) : this.scratch != null ? this.scratch.takeOrDevice(this.numFaces * 4L) : VkBuf.device(this.numFaces * 4L, 0);
+			this.cellDens = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			this.pressure = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			this.divergence = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			this.potential = sg != null ? sg.cells(8L, false) : VkBuf.device(this.numCells * 8L, 0);
+			this.cellHeat = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			this.wwCount[0] = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			this.wwCount[1] = sg != null ? sg.cells(4L, false) : VkBuf.device(this.numCells * 4L, 0);
+			if (this.ultra) {
+				this.curl = sg != null ? sg.cells(16L, false) : this.scratch != null ? this.scratch.takeOrDevice(this.numCells * 16L)
+					: VkBuf.device(this.numCells * 16L, 0);
+			}
+			this.solverMark = this.scratch != null ? this.scratch.mark() : null;
+			this.solver = this.usesOctree() ? null : new PressureSolver(this.nx, this.ny, this.nz, sg, this.scratch);
+			this.simTileCount = ((this.nx + 7) / 8) * ((this.ny + 7) / 8) * ((this.nz + 7) / 8);
+			this.simTileMarks = VkBuf.device(this.simTileCount * 4L, 0);
+			this.simTileState = VkBuf.device(this.simTileCount * 4L, 0);
+			this.simTileList = VkBuf.device((16L + 2L * this.simTileCount) * 4L, VkBuf.INDIRECT);
+			this.simTilesResetAll = true;
 		}
-		this.mesher = new SurfaceMesher(this.nx, this.ny, this.nz, subdivision);
 		this.freshGrid = true;
 	}
 
@@ -1021,12 +1233,17 @@ public final class WaterRegion implements AutoCloseable {
 	private void releaseGrid() {
 		for (AutoCloseable c : new AutoCloseable[]{
 			this.accum, this.vel, this.velOld, this.valid0, this.valid1, this.cellCount, this.cellDens, this.cellFlags, this.staticSolid,
-			this.pressure, this.divergence, this.potential, this.cellHeat, this.wwCount[0], this.wwCount[1], this.mpmGrid, this.solver, this.mesher
+			this.pressure, this.divergence, this.potential, this.cellHeat, this.wwCount[0], this.wwCount[1], this.mpmGrid, this.solver, this.mesher,
+			this.curl, this.lips, this.simTileMarks, this.simTileState, this.simTileList, this.octree
 		}) {
 			if (c != null) {
 				Vk.destroyLater(c);
 			}
 		}
+		this.octree = null;
+		this.curl = null;
+		this.lips = null;
+		this.simTileMarks = this.simTileState = this.simTileList = null;
 		this.accum = null;
 		this.vel = this.velOld = this.valid0 = this.valid1 = null;
 		this.cellCount = this.cellDens = this.cellFlags = this.staticSolid = null;
@@ -1035,9 +1252,15 @@ public final class WaterRegion implements AutoCloseable {
 		this.mpmGrid = null;
 		this.solver = null;
 		this.mesher = null;
+		this.scratch = null;
+		this.solverMark = null;
+		if (this.sparse != null) {
+			Vk.destroyLater(this.sparse::close);
+			this.sparse = null;
+		}
 	}
 
-	private void rebuildSolids(ClientLevel level, SolidCache solids, int[] oldMirror, int @Nullable [] old) {
+	private void rebuildSolids(ClientLevel level, SolidCache solids, byte[] oldMirror, int @Nullable [] old) {
 		int r = this.res;
 		if (old == null || this.ocean != null || oldMirror.length != old[3] * r * old[4] * r * old[5] * r) {
 			this.rebuildSolids(level, solids);
@@ -1053,7 +1276,7 @@ public final class WaterRegion implements AutoCloseable {
 			this.rebuildSolids(level, solids);
 			return;
 		}
-		int[] mirror = new int[this.numCells];
+		byte[] mirror = new byte[this.numCells];
 		int onx = old[3] * r;
 		int ony = old[4] * r;
 		int len = (x1 - x0) * r;
@@ -1083,7 +1306,7 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	private void rebuildSolids(ClientLevel level, SolidCache solids) {
-		this.solidMirror = new int[this.numCells];
+		this.solidMirror = new byte[this.numCells];
 		for (int bz = 0; bz < this.sz; bz++) {
 			for (int by = 0; by < this.sy; by++) {
 				for (int bx = 0; bx < this.sx; bx++) {
@@ -1161,10 +1384,22 @@ public final class WaterRegion implements AutoCloseable {
 		this.dirtyChunks.clear();
 	}
 
+	private static void putSolids(java.nio.IntBuffer dst, int dstIndex, byte[] src, int from, int count) {
+		int[] chunk = new int[Math.min(count, 1 << 16)];
+		for (int done = 0; done < count; ) {
+			int n = Math.min(chunk.length, count - done);
+			for (int i = 0; i < n; i++) {
+				chunk[i] = src[from + done + i];
+			}
+			dst.put(dstIndex + done, chunk, 0, n);
+			done += n;
+		}
+	}
+
 	private void uploadSolids(VkCommandBuffer cb) {
 		if (this.solidsFullUpload) {
 			VkBuf staging = VkBuf.upload(this.numCells * 4L, 0);
-			staging.mapped().asIntBuffer().put(0, this.solidMirror);
+			putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, 0, this.numCells);
 			staging.flush(0, this.numCells * 4L);
 			staging.copyTo(cb, this.staticSolid, 0, 0, this.numCells * 4L);
 			Vk.destroyLater(staging);
@@ -1175,7 +1410,7 @@ public final class WaterRegion implements AutoCloseable {
 			int lo = this.solidRangeLo;
 			int n = this.solidRangeHi - lo;
 			VkBuf staging = VkBuf.upload(n * 4L, 0);
-			staging.mapped().asIntBuffer().put(0, this.solidMirror, lo, n);
+			putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, lo, n);
 			staging.flush(0, n * 4L);
 			staging.copyTo(cb, this.staticSolid, 0, lo * 4L, n * 4L);
 			Vk.destroyLater(staging);
@@ -1204,7 +1439,14 @@ public final class WaterRegion implements AutoCloseable {
 					}
 				}
 				staging.flush(0, (long) rows * r * 4L);
-				VK10.vkCmdCopyBuffer(cb, staging.handle, this.staticSolid.handle, regions);
+				if (this.staticSolid instanceof me.skaffy.client.vk.SparseBuf) {
+					for (int k = 0; k < rows; k++) {
+						VkBufferCopy c = regions.get(k);
+						staging.copyTo(cb, this.staticSolid, c.srcOffset(), c.dstOffset(), c.size());
+					}
+				} else {
+					VK10.vkCmdCopyBuffer(cb, staging.handle, this.staticSolid.handle, regions);
+				}
 			} finally {
 				regions.free();
 			}
@@ -1252,8 +1494,11 @@ public final class WaterRegion implements AutoCloseable {
 		this.ensureCapacity(cb, incoming, numSources, incomingWhitewater);
 	}
 
+	private static final int BIG_PARTICLE_AREA = 4_000_000;
+
 	private void ensureCapacity(VkCommandBuffer cb, int incoming, int numSources, int incomingWhitewater) {
-		long estimate = (long) this.lastFluidCount + this.emittedSinceReadback + incoming + (long) numSources * this.res * this.res * this.res * 64;
+		long estimate = (long) this.lastFluidCount + this.emittedSinceReadback + incoming
+			+ (long) numSources * this.res * this.res * this.res * this.particlesPerCell() * 8L;
 		int perPart = me.skaffy.client.vk.SplitBuf.perPart(PARTICLE_BYTES);
 		int capLimit = this.material.isFluidSim() ? 2 * perPart
 			: this.material.isGranular() ? (int) Math.min(perPart, Vk.maxBufferBytes() / MPM_STATE_BYTES) : perPart;
@@ -1264,8 +1509,21 @@ public final class WaterRegion implements AutoCloseable {
 				me.skaffy.RealisticWater.LOGGER.warn(this.memoryWarning);
 			}
 		} else if (estimate > this.fluidCapacity * 0.8) {
-			int next = (int) Math.min(capLimit, Math.max(this.fluidCapacity * 2L, estimate * 3 / 2));
-			this.particles = grow(cb, this.particles, this.cur, this.fluidCapacity, next);
+			boolean big = this.fluidCapacity >= BIG_PARTICLE_AREA;
+			int next = WaterReplay.get().driving()
+				? (int) Math.min(capLimit, Math.max(this.fluidCapacity + this.fluidCapacity / 4L, estimate * 5 / 4))
+				: big ? (int) Math.min(capLimit, Math.max(this.fluidCapacity + this.fluidCapacity / 2L, estimate * 4 / 3))
+				: (int) Math.min(capLimit, Math.max(this.fluidCapacity * 2L, estimate * 3 / 2));
+			try {
+				this.particles = grow(cb, this.particles, this.cur, this.fluidCapacity, next);
+			} catch (VkOutOfMemory e) {
+				int least = (int) Math.min(capLimit, Math.max(this.fluidCapacity + 1L, estimate + estimate / 8));
+				if (e.tooLarge || least >= next) {
+					throw e;
+				}
+				next = least;
+				this.particles = grow(cb, this.particles, this.cur, this.fluidCapacity, next);
+			}
 			if (this.material.isGranular()) {
 				VkBuf[] grown = grow(cb, this.mpmState, this.cur, (long) this.fluidCapacity * MPM_STATE_BYTES, (long) next * MPM_STATE_BYTES);
 				this.mpmState[0] = grown[0];
@@ -1319,7 +1577,7 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	private int[] emitLattice(Emitter e) {
-		return this.material.isLeaves() ? e.leafLattice() : this.material.isGas() ? e.gasLattice() : e.lattice(this.res);
+		return this.material.isLeaves() ? e.leafLattice() : this.material.isGas() ? e.gasLattice() : e.lattice(this.res, this.perAxis);
 	}
 
 	private int emitCount(Emitter e) {
@@ -1652,6 +1910,23 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	private final List<WaterRegion> absorbQueue = new ArrayList<>();
+
+	void recordSparseWarmup(VkCommandBuffer cb, Desc ubo) {
+		if (this.pendingShift != null) {
+			if (this.initialized) {
+				ComputeProgram[] p = programs();
+				int[] d = this.pendingShift;
+				p[14].bind(cb, ubo, this.particles[this.cur].part0(), Desc.ssbo(this.counters), this.particles[this.cur].part1());
+				p[14].push(cb, C_FLUID + this.cur, this.fluidCapacity, 0, 0, Program.f(d[0]), Program.f(d[1]), Program.f(d[2]), 0);
+				p[14].dispatchIndirect(cb, this.args, ARGS_FLUID_DISPATCH);
+				p[14].bind(cb, ubo, this.whitewater[this.wwCur].part0(), Desc.ssbo(this.counters), this.whitewater[this.wwCur].part1());
+				p[14].push(cb, C_WW + this.wwCur, this.wwCapacity, 0, 0, Program.f(d[0]), Program.f(d[1]), Program.f(d[2]), 0);
+				p[14].dispatchIndirect(cb, this.args, ARGS_WW_DISPATCH);
+			}
+			this.pendingShift = null;
+			this.pendingShiftHappened = true;
+		}
+	}
 
 	void record(VkCommandBuffer cb, Desc ubo, int steps, int numSources, int frame, VkBuf frameView, int numRemovals, List<float[]> blasts) {
 		int slot = Vk.ringSlot();
@@ -2172,6 +2447,52 @@ public final class WaterRegion implements AutoCloseable {
 		this.fillMeta[slot] = new int[]{this.ox + x0, this.oy + y0, this.oz + z0, dx, dy, dz};
 	}
 
+	private void recordSimTiles(VkCommandBuffer cb, Desc ubo, int src, int wwSrc) {
+		ComputeProgram[] p = programs();
+		if (this.simTilesResetAll || this.pendingShiftHappened) {
+			this.simTileState.fill(cb, 1);
+			this.simTilesResetAll = false;
+		}
+		this.simTileMarks.fill(cb, 0);
+		this.simTileList.fill(cb, 0L, 64L, 0);
+		Vk.barrier(cb);
+		boolean all = this.ocean != null;
+		if (!all) {
+			p[44].bind(cb, ubo, this.particles[src].part0(), this.particles[src].part1(), Desc.ssbo(this.counters), Desc.ssbo(this.simTileMarks));
+			p[44].push(cb, C_FLUID + src, this.fluidCapacity);
+			p[44].dispatch(cb, SIM_TILE_MARK_GROUPS, 1, 1);
+			if (this.whitewaterOn()) {
+				p[44].bind(cb, ubo, this.whitewater[wwSrc].part0(), this.whitewater[wwSrc].part0(), Desc.ssbo(this.counters),
+					Desc.ssbo(this.simTileMarks));
+				p[44].push(cb, C_WW + wwSrc, this.wwCapacity);
+				p[44].dispatch(cb, SIM_TILE_MARK_GROUPS, 1, 1);
+			}
+			Vk.barrier(cb);
+		}
+		int margin = Math.max(1, Math.ceilDiv(Math.max(0, WaterSettings.extrapolationLayers) + 4, 8));
+		p[45].bind(cb, ubo, Desc.ssbo(this.simTileMarks), Desc.ssbo(this.simTileState), Desc.ssbo(this.simTileList));
+		p[45].push(cb, this.simTileCount, margin, all ? 1 : 0);
+		p[45].dispatch(cb, ComputeProgram.groups(this.simTileCount, 256), 1, 1);
+		Vk.barrier(cb);
+		p[46].bind(cb, ubo, Desc.ssbo(this.simTileList));
+		p[46].dispatch(cb, 1, 1, 1);
+		Vk.barrier(cb);
+		p[47].bind(cb, ubo, Desc.ssbo(this.simTileList), Desc.ssbo(this.cellCount), Desc.ssbo(this.cellDens), Desc.ssbo(this.wwCount[0]),
+			Desc.ssbo(this.wwCount[1]), Desc.ssbo(this.cellHeat), Desc.ssbo(this.cellFlags), Desc.ssbo(this.staticSolid));
+		p[47].push(cb, this.simTileCount);
+		p[47].dispatchIndirect(cb, this.simTileList, SIM_TILE_RESETS);
+		Vk.barrier(cb);
+	}
+
+	private static final long SIM_TILE_CELLS = 16L;
+	private static final long SIM_TILE_RESETS = 32L;
+	private static final int SIM_TILE_MARK_GROUPS = 1024;
+	private int simTileCount;
+	private @Nullable VkBuf simTileMarks;
+	private @Nullable VkBuf simTileState;
+	private @Nullable VkBuf simTileList;
+	private boolean simTilesResetAll;
+
 	private void step(VkCommandBuffer cb, Desc ubo, int numSources, int[] box, boolean first) {
 		ComputeProgram[] p = programs();
 		int src = this.cur;
@@ -2204,9 +2525,10 @@ public final class WaterRegion implements AutoCloseable {
 		if (this.ocean != null) {
 			this.counters.fill(cb, C_OCEAN_DEVIATION * 4L, 4, 0);
 		}
+		this.recordSimTiles(cb, ubo, src, wwSrc);
 		p[2].bind(cb, ubo, this.accum.part0(), Desc.ssbo(this.cellCount), Desc.ssbo(this.cellDens), Desc.ssbo(this.wwCount[wwDst]),
-			Desc.ssbo(this.cellHeat), this.accum.part1());
-		p[2].dispatch(cb, ComputeProgram.groups((long) boxCells(box) + boxFaces(box), 256), 1, 1);
+			Desc.ssbo(this.cellHeat), this.accum.part1(), Desc.ssbo(this.simTileList));
+		p[2].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 
 		p[0].bind(cb, ubo, Desc.ssbo(this.counters), Desc.ssbo(this.args));
 		p[0].push(cb, C_FLUID + src, C_WW + wwSrc);
@@ -2220,40 +2542,77 @@ public final class WaterRegion implements AutoCloseable {
 		Vk.barrier(cb);
 
 		p[4].bind(cb, ubo, Desc.ssbo(this.staticSolid), Desc.ssbo(this.cellCount), Desc.ssbo(this.cellFlags),
-			Desc.ssbo(this.cellHeat != null ? this.cellHeat : this.cellCount));
-		p[4].dispatch(cb, cellGroups, 1, 1);
+			Desc.ssbo(this.cellHeat != null ? this.cellHeat : this.cellCount), Desc.ssbo(this.simTileList));
+		p[4].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 		Vk.barrier(cb);
 
 		p[5].bind(cb, ubo, this.accum.part0(), Desc.ssbo(this.vel), Desc.ssbo(this.velOld), Desc.ssbo(this.valid0), Desc.ssbo(this.cellFlags),
-			this.accum.part1());
-		p[5].dispatch(cb, faceGroups, 1, 1);
+			this.accum.part1(), Desc.ssbo(this.simTileList));
+		p[5].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 		Vk.barrier(cb);
 
 		if (this.viscosityValue() > 0.0F && this.viscosityIterations() > 0) {
 			this.viscosity(cb, ubo, faceGroups);
 		}
 
+		if (this.ultra && this.curl != null && WaterSettings.ultraSwirl > 0.0F) {
+			p[41].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.curl), Desc.ssbo(this.simTileList));
+			p[41].push(cb, 0);
+			p[41].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
+			Vk.barrier(cb);
+			p[41].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.curl), Desc.ssbo(this.simTileList));
+			p[41].push(cb, 1);
+			p[41].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
+			Vk.barrier(cb);
+		}
+
 		p[6].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.cellDens), Desc.ssbo(this.divergence),
-			Desc.ssbo(this.pressure));
-		p[6].dispatch(cb, cellGroups, 1, 1);
+			Desc.ssbo(this.pressure), Desc.ssbo(this.simTileList));
+		p[6].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 		Vk.barrier(cb);
 
-		this.solver.solve(cb, ubo, this.cellFlags, this.divergence, this.pressure, Math.max(1, WaterSettings.cgIterations), box);
-
-		p[7].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.pressure), Desc.ssbo(this.valid0));
-		p[7].dispatch(cb, faceGroups, 1, 1);
-		Vk.barrier(cb);
+		int iterations = Math.max(1, WaterSettings.cgIterations);
+		if (this.ultra) {
+			iterations = Math.max(iterations, WaterSettings.ultraSolverIterations);
+		}
+		boolean octreeStep = this.usesOctree();
+		if (octreeStep && this.solver != null) {
+			Vk.destroyLater(this.solver);
+			this.solver = null;
+		} else if (!octreeStep && this.solver == null) {
+			if (this.scratch != null && this.solverMark != null) {
+				this.scratch.reset(this.solverMark);
+			}
+			this.solver = new PressureSolver(this.nx, this.ny, this.nz, this.sparse, this.sparse == null ? this.scratch : null);
+		}
+		if (this.solver != null && this.mesher != null && this.mesher.scratchClobbered) {
+			this.solver.clearBorrowed = true;
+			this.mesher.scratchClobbered = false;
+		}
+		if (octreeStep) {
+			if (this.octree == null) {
+				this.octree = new OctreeSolver();
+			}
+			this.octree.solve(cb, ubo, this.cellFlags, this.divergence, this.pressure, Math.max(1, WaterSettings.ultraOctreeIterations), box,
+				Math.max(1, WaterSettings.ultraOctreeBand), true);
+			this.octree.project(cb, ubo, this.vel, this.cellFlags, this.pressure, this.valid0, this.simTileList, SIM_TILE_CELLS);
+		} else {
+			this.solver.solve(cb, ubo, this.cellFlags, this.divergence, this.pressure, iterations, box);
+			p[7].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.pressure), Desc.ssbo(this.valid0), Desc.ssbo(this.simTileList));
+			p[7].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
+			Vk.barrier(cb);
+		}
 
 		VkBuf[] valid = {this.valid0, this.valid1};
 		for (int k = 0; k < WaterSettings.extrapolationLayers; k++) {
-			p[8].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(valid[k % 2]), Desc.ssbo(valid[(k + 1) % 2]));
-			p[8].dispatch(cb, faceGroups, 1, 1);
+			p[8].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(valid[k % 2]), Desc.ssbo(valid[(k + 1) % 2]), Desc.ssbo(this.simTileList));
+			p[8].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 			Vk.barrier(cb);
 		}
 
 		if (ww) {
-			p[9].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.cellDens), Desc.ssbo(this.potential));
-			p[9].dispatch(cb, cellGroups, 1, 1);
+			p[9].bind(cb, ubo, Desc.ssbo(this.vel), Desc.ssbo(this.cellFlags), Desc.ssbo(this.cellDens), Desc.ssbo(this.potential), Desc.ssbo(this.simTileList));
+			p[9].dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 			Vk.barrier(cb);
 		}
 
@@ -2263,9 +2622,18 @@ public final class WaterRegion implements AutoCloseable {
 			Desc.ssbo(this.potential), this.whitewater[wwDst].part0(), Desc.ssbo(this.wwCount[wwSrc]), Desc.ssbo(this.cellCount),
 			Desc.ssbo(this.cellHeat), Desc.ssbo(this.light), Desc.ssbo(this.heatEventBuffer(Vk.ringSlot())), this.particles[src].part1(),
 			this.particles[dst].part1());
-		p[10].push(cb, C_FLUID + src, C_FLUID + dst, 0, this.seed++, C_WW + wwDst, ww ? 1 : 0, MAX_HEAT_EVENTS);
+		p[10].push(cb, C_FLUID + src, C_FLUID + dst, 0, this.seed++, C_WW + wwDst, ww ? 1 : 0, MAX_HEAT_EVENTS, replayWindow() ? 1 : 0);
 		p[10].dispatchIndirect(cb, this.args, ARGS_FLUID_DISPATCH);
 		Vk.barrier(cb);
+
+		if (this.octree != null && this.ultra) {
+			boolean merging = octreeStep && WaterSettings.ultraOctreeParticles;
+			if (merging || this.octreeMerged) {
+				this.octree.adaptParticles(cb, ubo, this.particles[dst].part0(), this.particles[dst].part1(), this.counters, this.cellFlags,
+					C_FLUID + dst, this.fluidCapacity, this.seed++, box, !merging);
+				this.octreeMerged = merging;
+			}
+		}
 
 		if (ww) {
 			p[11].bind(cb, ubo,
@@ -2282,6 +2650,38 @@ public final class WaterRegion implements AutoCloseable {
 	}
 
 	private boolean pendingShiftHappened;
+
+	void recordCaustics(VkCommandBuffer cb, Desc ubo, VkBuf map, org.joml.Vector3f sun) {
+		int[] b = this.box;
+		if (!this.ultra || !this.initialized || !this.hasWindow || b == null || this.cellCount == null || sun.y < 0.2F) {
+			return;
+		}
+		float spacing = (float) this.res / Math.max(1, WaterSettings.ultraCausticPhotons);
+		float height = b[4] - b[1];
+		float sx = sun.x / sun.y * height;
+		float sz = sun.z / sun.y * height;
+		float x1 = b[3] + Math.max(0.0F, sx);
+		float z1 = b[5] + Math.max(0.0F, sz);
+		double topWorld = (double) this.oy * this.res + b[4];
+		double shiftX = (double) sun.x / sun.y * topWorld;
+		double shiftZ = (double) sun.z / sun.y * topWorld;
+		double wantX = (double) this.ox * this.res + b[0] + Math.min(0.0F, sx);
+		double wantZ = (double) this.oz * this.res + b[2] + Math.min(0.0F, sz);
+		float x0 = (float) (Math.floor((wantX - shiftX) / spacing) * spacing + shiftX - (double) this.ox * this.res);
+		float z0 = (float) (Math.floor((wantZ - shiftZ) / spacing) * spacing + shiftZ - (double) this.oz * this.res);
+		int nxp = Math.max(1, (int) Math.ceil((x1 - x0) / spacing));
+		int nzp = Math.max(1, (int) Math.ceil((z1 - z0) / spacing));
+		long photons = (long) nxp * nzp;
+		if (photons > Integer.MAX_VALUE / 2) {
+			return;
+		}
+		Vk.barrier(cb);
+		ComputeProgram p = programs()[42];
+		p.bind(cb, ubo, Desc.ssbo(this.cellCount), Desc.ssbo(this.staticSolid), Desc.ssbo(map));
+		org.joml.Vector3f sunN = new org.joml.Vector3f(sun).normalize();
+		p.push(cb, nxp, nzp, Program.f(sunN.x), Program.f(sunN.z), Program.f(x0), Program.f(z0), Program.f(spacing), Program.f(b[4]));
+		p.dispatch(cb, ComputeProgram.groups(photons, 64), 1, 1);
+	}
 
 	private void recordSeaHeights(VkCommandBuffer cb, Desc ubo) {
 		OceanZone z = this.ocean;
@@ -2463,9 +2863,9 @@ public final class WaterRegion implements AutoCloseable {
 		for (int k = 0; k < sweeps; k++) {
 			int src = k == 0 ? -1 : ((k - 1) % 2) * this.numFaces;
 			int dst = k == sweeps - 1 ? -1 : (k % 2) * this.numFaces;
-			visc.bind(cb, ubo, Desc.ssbo(this.vel), this.accum.part0(), Desc.ssbo(this.cellFlags), this.accum.part1());
+			visc.bind(cb, ubo, Desc.ssbo(this.vel), this.accum.part0(), Desc.ssbo(this.cellFlags), this.accum.part1(), Desc.ssbo(this.simTileList));
 			visc.push(cb, src, dst, 0, 0, Program.f(nu), 0, 0, 0);
-			visc.dispatch(cb, faceGroups, 1, 1);
+			visc.dispatchIndirect(cb, this.simTileList, SIM_TILE_CELLS);
 			Vk.barrier(cb);
 		}
 	}
@@ -2592,6 +2992,12 @@ public final class WaterRegion implements AutoCloseable {
 	@Override
 	public void close() {
 		this.releaseGrid();
+		for (VkBuf b : new VkBuf[]{this.flowParts, this.flowArgs, this.flowColumns, this.flowColumnsRaw}) {
+			if (b != null) {
+				Vk.destroyLater(b);
+			}
+		}
+		this.flowParts = this.flowArgs = this.flowColumns = this.flowColumnsRaw = null;
 		for (AutoCloseable c : new AutoCloseable[]{
 			this.particles[0], this.particles[1], this.whitewater[0], this.whitewater[1], this.mpmState[0], this.mpmState[1], this.surfaceParticles,
 			this.dropletIds, this.leafRank, this.counters, this.light,

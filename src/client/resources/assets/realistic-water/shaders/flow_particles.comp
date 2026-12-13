@@ -1,0 +1,218 @@
+#version 450
+
+#include "common.glsl"
+#include "flow_common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Parts { Particle parts[]; };
+layout(std430, binding = 2) readonly buffer PartsHi { Particle partsHi[]; };
+#define PART_AT(i) (uint(i) < SPLIT_PART ? parts[uint(i)] : partsHi[uint(i) - SPLIT_PART])
+layout(std430, binding = 3) readonly buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer Count { int cellCount[]; };
+layout(std430, binding = 5) readonly buffer WwCount { int wwCount[]; };
+layout(std430, binding = 6) readonly buffer Static { uint staticSolid[]; };
+layout(std430, binding = 7) readonly buffer Columns { vec4 columns[]; };
+layout(std430, binding = 8) writeonly buffer Flow { vec4 flow[]; };
+layout(std430, binding = 9) buffer Args { uint args[]; };
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+int countAt(ivec3 c) {
+    return inBox(c) ? cellCount[cellIndex(c)] : 0;
+}
+
+bool solidCell(vec3 xs) {
+    ivec3 c = ivec3(floor(xs));
+    return inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
+
+void jacobiRotate(inout float a[3][3], inout float v[3][3], int p, int q) {
+    float apq = a[p][q];
+    if (abs(apq) < 1e-20) {
+        return;
+    }
+    float app = a[p][p];
+    float aqq = a[q][q];
+    float theta = (aqq - app) / (2.0 * apq);
+    float t = 1.0 / (abs(theta) + sqrt(theta * theta + 1.0));
+    if (theta < 0.0) {
+        t = -t;
+    }
+    float c = 1.0 / sqrt(t * t + 1.0);
+    float s = t * c;
+    a[p][p] = app - t * apq;
+    a[q][q] = aqq + t * apq;
+    a[p][q] = 0.0;
+    a[q][p] = 0.0;
+    int r = 3 - p - q;
+    float arp = a[r][p];
+    float arq = a[r][q];
+    a[r][p] = c * arp - s * arq;
+    a[p][r] = c * arp - s * arq;
+    a[r][q] = s * arp + c * arq;
+    a[q][r] = s * arp + c * arq;
+    for (int k = 0; k < 3; k++) {
+        float vkp = v[k][p];
+        float vkq = v[k][q];
+        v[k][p] = c * vkp - s * vkq;
+        v[k][q] = s * vkp + c * vkq;
+    }
+}
+
+void main() {
+    uint i = GID_U;
+    uint count = counters[pc.a.x];
+    if (i == 0u) {
+        args[0] = 6u;
+    }
+    if (i >= count) {
+        return;
+    }
+    Particle p = PART_AT(i);
+    float h = G.domainOrigin.w;
+    vec3 xs = p.pos.xyz;
+    vec3 x = G.domainOrigin.xyz + xs * h;
+    if (p.pos.w < 0.0) {
+        return;
+    }
+    vec3 v = p.vel.xyz * h;
+    ivec3 c = ivec3(floor(xs));
+
+    ivec3 bd = G.boxMax.xyz - G.boxMin.xyz;
+    ivec2 col = c.xz - G.boxMin.xz;
+    if (all(greaterThanEqual(col, ivec2(0))) && all(lessThan(col, bd.xz))) {
+        uint ci = uint(col.x + col.y * bd.x) * 2u;
+        vec4 ca = columns[ci];
+        vec4 cb = columns[ci + 1u];
+        float over = v.y > 1.5 ? 1.0 : 2.5;
+        if (ca.x >= 0.0 && xs.y < ca.x + over && xs.y >= cb.x) {
+            return;
+        }
+    }
+
+    float ppc = max(G.simA.y, 1.0);
+    float spacing = flowSpacing();
+    float base = 0.8 * spacing;
+    float kernel = 2.0 * h;
+    float wsum = 1.0;
+    vec3 m1 = vec3(0.0);
+    mat3 m2 = mat3(0.0);
+    float neighbours = 0.0;
+    float filled = 0.0;
+    for (int k = 0; k < 27; k++) {
+        ivec3 q = c + ivec3(k % 3, (k / 3) % 3, k / 9) - 1;
+        int n = countAt(q);
+        if (n <= 0) {
+            continue;
+        }
+        filled += min(float(n) / ppc, 1.0);
+        vec3 d = ((vec3(q) + 0.5) - xs) * h;
+        float dist = length(d) / kernel;
+        if (dist >= 1.0) {
+            continue;
+        }
+        float w = float(n) * (1.0 - dist * dist * dist);
+        wsum += w;
+        m1 += w * d;
+        m2 += w * mat3(d * d.x, d * d.y, d * d.z);
+        neighbours += float(n);
+    }
+    float packed = clamp(filled / 27.0, 0.0, 1.0);
+    float drop = base * mix(0.45, 1.0, smoothstep(0.15, 0.6, packed));
+    float bulk = clamp(1.05 * pow(max(packed, 0.03), -0.33333334), 1.0, 2.8);
+    vec3 centre = x;
+    vec3 e0 = vec3(drop, 0.0, 0.0);
+    vec3 e1 = vec3(0.0, drop, 0.0);
+    vec3 e2 = vec3(0.0, 0.0, drop);
+    float reach = drop;
+    float film = 0.0;
+    float filmWide = 0.0;
+    float filmLong = 0.0;
+    float whole = smoothstep(0.8, 0.95, packed);
+    bool grounded = solidCell(xs - vec3(0.0, (0.03125 + 0.03) / h, 0.0));
+
+    if (neighbours >= 10.0) {
+        vec3 mean = m1 / wsum;
+        mat3 cov = m2 * (1.0 / wsum) - mat3(mean * mean.x, mean * mean.y, mean * mean.z);
+        float a[3][3];
+        float ev[3][3];
+        for (int r = 0; r < 3; r++) {
+            for (int q = 0; q < 3; q++) {
+                a[r][q] = cov[q][r];
+                ev[r][q] = r == q ? 1.0 : 0.0;
+            }
+        }
+        for (int it = 0; it < 5; it++) {
+            jacobiRotate(a, ev, 0, 1);
+            jacobiRotate(a, ev, 0, 2);
+            jacobiRotate(a, ev, 1, 2);
+        }
+        vec3 sd = sqrt(max(vec3(a[0][0], a[1][1], a[2][2]), vec3(1e-10)));
+        float most = max(sd.x, max(sd.y, sd.z));
+        vec3 sc = max(sd, vec3(most / 4.0));
+        float gm = pow(sc.x * sc.y * sc.z, 0.33333334);
+        vec3 rad = base * bulk * sc / gm;
+        e0 = vec3(ev[0][0], ev[1][0], ev[2][0]) * rad.x;
+        e1 = vec3(ev[0][1], ev[1][1], ev[2][1]) * rad.y;
+        e2 = vec3(ev[0][2], ev[1][2], ev[2][2]) * rad.z;
+        reach = max(rad.x, max(rad.y, rad.z));
+        centre = x + mean * 0.7;
+        if (!grounded && !solidCell(xs - vec3(0.0, 0.35 / h, 0.0))) {
+            float falling = 1.0 - smoothstep(0.0, 1.5, v.y);
+            float lump = max(mix(1.0, smoothstep(0.3, 0.5, packed), falling), whole);
+            e0 *= lump;
+            e1 *= lump;
+            e2 *= lump;
+            reach *= lump;
+            if (lump < 0.05) {
+                reach = 0.0;
+            }
+            film = falling * (1.0 - smoothstep(0.35, 0.6, packed)) * (1.0 - whole);
+            filmWide = 0.08;
+            filmLong = clamp(length(v) * 0.05, filmWide, filmWide * 3.5);
+        }
+    } else if (!grounded) {
+        float speed = length(v);
+        vec3 a0 = speed > 0.05 ? v / speed : vec3(0.0, -1.0, 0.0);
+        vec3 a1 = cross(vec3(0.0, 1.0, 0.0), a0);
+        if (dot(a1, a1) < 0.02) {
+            a1 = vec3(1.0, 0.0, 0.0);
+        }
+        a1 = normalize(a1 - a0 * dot(a1, a0));
+        vec3 a2 = cross(a0, a1);
+        float among = smoothstep(0.3, 1.5, wsum - 1.0);
+        float rising = smoothstep(0.0, 1.5, v.y);
+        float wide = mix(drop * 0.75, base * 0.9, among);
+        float lng = clamp(speed * 0.014, wide, wide * 2.0);
+        e0 = a0 * lng;
+        e1 = a1 * wide;
+        e2 = a2 * wide;
+        reach = max(lng, wide);
+        if (wide < 0.004) {
+            reach = 0.0;
+        }
+        film = (1.0 - rising) * (1.0 - whole);
+        filmWide = mix(0.16, 0.08, smoothstep(0.5, 3.0, wsum - 1.0));
+        filmLong = clamp(speed * 0.05, filmWide, filmWide * 3.5);
+    } else {
+        float wide = 0.2 * sqrt(spacing * spacing * spacing * 1000.0);
+        centre = vec3(x.x, x.y - 0.03125 + 0.008, x.z);
+        e0 = vec3(wide, 0.0, 0.0);
+        e1 = vec3(0.0, 0.006, 0.0);
+        e2 = vec3(0.0, 0.0, wide);
+        reach = wide;
+    }
+
+    float white = 0.0;
+    if (inBox(c)) {
+        white = clamp(float(wwCount[cellIndex(c)]) / 6.0, 0.0, 1.0) * clamp(G.ultraF.x, 0.0, 3.0);
+    }
+    if (reach <= 0.0 && film <= 0.004) {
+        return;
+    }
+    uint o = atomicAdd(args[1], 1u) * FLOW_STRIDE;
+    flow[o] = vec4(x, 1.0 + packed);
+    flow[o + 1u] = vec4(v, white);
+    flow[o + 2u] = vec4(centre, reach);
+    flow[o + 3u] = vec4(e0, film);
+    flow[o + 4u] = vec4(e1, filmWide);
+    flow[o + 5u] = vec4(e2, filmLong);
+}

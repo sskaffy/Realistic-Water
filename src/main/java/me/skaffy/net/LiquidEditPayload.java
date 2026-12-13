@@ -45,8 +45,8 @@ public record LiquidEditPayload(int action, CustomLiquid liquid, boolean newSlot
 			case SAVE -> {
 				int slot = this.newSlot ? liquids.freeSlot() : this.liquid.slot();
 				if (slot < 0) {
-					player.sendSystemMessage(Component.literal("Every liquid slot of this world is in use (" + CustomLiquid.MAX_SLOTS
-						+ "). Delete a liquid you no longer need first."));
+					player.sendSystemMessage(Component.literal("Every custom material slot of this world is in use (" + CustomLiquid.MAX_SLOTS
+						+ "). Delete one you no longer need first."));
 					return;
 				}
 				liquids.put(this.liquid.withSlot(slot));
@@ -62,7 +62,9 @@ public record LiquidEditPayload(int action, CustomLiquid liquid, boolean newSlot
 				if (known == null) {
 					return;
 				}
-				ItemStack stack = CustomLiquidBucketItem.stack(known.slot(), known, this.action == INFINITE_BUCKET);
+				ItemStack stack = known.is(me.skaffy.liquid.MaterialForm.GLASS)
+					? me.skaffy.item.CustomGlassItem.stack(known.slot(), known, this.action == INFINITE_BUCKET ? 64 : 16)
+					: CustomLiquidBucketItem.stack(known.slot(), known, this.action == INFINITE_BUCKET);
 				player.getInventory().placeItemBackInInventory(stack, net.minecraft.util.Prediction.SERVER_ONLY);
 			}
 			default -> {

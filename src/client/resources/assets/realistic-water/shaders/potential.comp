@@ -5,6 +5,8 @@ layout(std430, binding = 1) readonly buffer Vel { float vel[]; };
 layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
 layout(std430, binding = 3) readonly buffer Dens { int cellDens[]; };
 layout(std430, binding = 4) writeonly buffer Pot { vec2 potential[]; };
+layout(std430, binding = 5) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
 
 uint typeAt(ivec3 c) {
     return inBox(c) ? (cellFlags[cellIndex(c)] & 0xFFu) : CELL_AIR;
@@ -29,12 +31,12 @@ float densAt(ivec3 c) {
     return float(cellDens[cellIndex(c)]) / FP_SCALE;
 }
 
+// active simulation tiles only (sim_tiles.glsl)
 void main() {
-    int bt = int(GID_U);
-    if (bt >= G.boxMin.w) {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
         return;
     }
-    ivec3 c = boxCell(bt);
     int i = cellIndex(c);
     if ((cellFlags[i] & 0xFFu) != CELL_FLUID) {
         potential[i] = vec2(0.0);

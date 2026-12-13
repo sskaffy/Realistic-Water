@@ -48,8 +48,11 @@ public final class WaterSettingsInfo {
 	private WaterSettingsInfo() {
 	}
 
+	public static final java.util.Set<String> RENDER_CATEGORIES = java.util.Set.of("Clip recording", "Replay render", "Render keys",
+		"On screen in renders");
+
 	public static List<String> categories() {
-		return List.copyOf(BY_CATEGORY.keySet());
+		return BY_CATEGORY.keySet().stream().filter(c -> !RENDER_CATEGORIES.contains(c)).toList();
 	}
 
 	public static List<String> names(String category) {
@@ -125,6 +128,13 @@ public final class WaterSettingsInfo {
 				+ "realistic water turns into realistic water, so a vanilla stream keeps filling a realistic pool.");
 		integer("resolution", "Resolution", Cost.EXTREME, "Cells per block in each direction: 6 to 12 is 8x the cells and particles, so roughly 8x the GPU time and memory.", 1, 16,
 			"How many simulation cells fit along one block for water. Higher gives finer splashes, thinner sheets and smaller drops. Changing it rebuilds every water body.");
+		toggle("modelCollision", "Water follows the model", Cost.LOW, "Players and humanoid mobs take 7 collider slots instead of 1.",
+			"Players and humanoid mobs push water, sand, leaves and steam with the shape of their model (legs, body, arms, head, "
+				+ "swinging as they walk) instead of their square hitbox. Other mobs still use their hitbox.");
+		num("vramLimitGb", "Dedicated VRAM limit (GB)", Cost.NONE, "Past the limit new water memory lives in system RAM, which the GPU reads more slowly.", 0, 256, 0.5,
+			"The most dedicated graphics memory the game may fill before new water memory goes to system RAM instead. 0 = automatic: "
+				+ "90% of your graphics card's VRAM, always leaving at least 1 GB for Windows and other programs (about 14.3 on a "
+				+ "16 GB card). Set a number to use exactly that; a very high number means no limit.");
 		integer("boxMargin", "Box margin", Cost.MEDIUM, "Every extra cell of margin adds a shell of cells that are solved each step.", 0, 24,
 			"Empty cells kept around the water so it has room to move into before the simulated area grows.");
 		num("windowLookahead", "Fast-water lookahead", Cost.LOW, "Only uses more GPU memory; empty room is not solved.", 0, 3, 0.05,
@@ -137,6 +147,13 @@ public final class WaterSettingsInfo {
 			"Upper limit on substeps per frame while playing. When the limit is hit the water runs in slow motion instead of going unstable.");
 		num("flipRatio", "FLIP ratio", Cost.NONE, LOOK, 0.8, 1, 0.001,
 			"How much particles keep their own motion (FLIP) versus taking the smoothed grid velocity (PIC). Higher is splashier and livelier, lower is calmer and thicker.");
+		num("surfaceFlatten", "Calm surface smoothing", Cost.LOW, LOOK, 0, 1, 0.05,
+			"Blocks over which the top of the water is evened out. The surface is built from particles, so even still water has "
+				+ "small lumps; this smooths the upward-facing top (not edges, walls or falls) so still water looks flat and the "
+				+ "small waves drawn on it show. 0 = off.");
+		num("calmDamping", "Calm water damping", Cost.NONE, LOOK, 0, 1, 0.05,
+			"How fast slow water loses its motion (water style 2). 1 = the old strong settling: still water goes dead calm almost at "
+				+ "once and feels heavy. Lower keeps small waves and sloshing alive longer, so water feels lighter; 0 = no extra damping.");
 		num("volumeCorrection", "Volume correction", Cost.NONE, ONE_PASS, 0, 6, 0.1,
 			"How hard the solver pushes apart particles that have bunched up, so water keeps its volume instead of slowly shrinking.");
 		num("maxSpeed", "Max speed", Cost.LOW, "Faster water needs more substeps to stay stable.", 1, 100, 1,
@@ -166,6 +183,79 @@ public final class WaterSettingsInfo {
 			"How full a spring block (infinite water or lava) keeps itself, from empty to a full block.");
 		toggle("bucketMakesSource", "Bucket makes spring", Cost.NONE, "Currently unused.",
 			"Left over from an older version and currently has no effect.");
+
+		category("Ultra realistic water");
+		integer("ultraParticlesPerSide", "Particles per cell side", Cost.EXTREME,
+			"Particles per cell = this cubed: 2 = 8, 3 = 27 (about 3.4x the particle work), 4 = 64 (8x). The grid work stays the same.", 2, 4,
+			"How many water particles Ultra water packs into each simulation cell, along each side. More means smaller particles: thin "
+				+ "streams, sheets and pours have several particles across instead of one or two, so they stay smooth and thin instead "
+				+ "of breaking into blobs. Changing it rebuilds every water body.");
+		toggle("ultraFlowLook", "Height map", Cost.HIGH, "Draws every Ultra particle as a small ellipsoid and smooths them on screen; a few full-screen passes.",
+			"Draws calm Ultra water as one smooth height map surface (pools, lakes, rivers) with ripples riding the current, and "
+				+ "moving water as thin, smooth surfaces melted together from the water particles, with flying water as continuous "
+				+ "thin sheets. The simulation underneath is the same. Off uses the looks below instead.");
+		num("ultraFlowFoam", "Height map foam", Cost.NONE, LOOK, 0, 3, 0.05, "How much white water the height map look shows where the water churns.");
+		num("ultraFlowRipples", "Height map ripples", Cost.NONE, LOOK, 0, 3, 0.05, "Strength of the small ripples carried along by the current.");
+		num("ultraFlowSwell", "Height map swell", Cost.NONE, LOOK, 0, 4, 0.05, "Strength of the long slow swells on deep water.");
+		num("ultraFlowClarity", "Height map clarity", Cost.NONE, LOOK, 0.25, 4, 0.05, "How clear the water is: higher sees deeper before it turns blue.");
+		toggle("ultraRayTrace", "Ray-traced look", Cost.EXTREME, "Every ultra water pixel walks a light ray through the 3D water: often the most expensive thing on screen.",
+			"Draws Ultra water like an offline render: light bends through the real 3D water (in and out of every wave, sheet and drop), turns "
+				+ "blue along its path, goes milky white where the water is churned with air, and reflects a bright sky. Off (the default) is the "
+				+ "game-style look: scrolling ripples, clear turquoise to deep blue, crisp reflections, light lines on the floor and foam at the edges.");
+		integer("ultraTraceSteps", "Ray steps", Cost.HIGH, "Cost per pixel grows with it.", 8, 1024,
+			"How far each light ray may walk through the water, in small steps. Deep or big bodies of water need more.");
+		num("ultraTint", "Blue tint", Cost.NONE, LOOK, 0, 3, 0.05,
+			"0 is clear real water, 1 is the deep saturated blue of a rendered fluid simulation, higher is bluer still.");
+		num("ultraAeration", "Churned whiteness", Cost.NONE, LOOK, 0, 4, 0.05,
+			"How milky white water gets where it is full of air bubbles (under falls, splashes, rapids).");
+		num("ultraDetail", "Surface detail", Cost.NONE, LOOK, 0, 3, 0.05,
+			"Strength of the small crinkles on the surface, strongest where the water is churning.");
+		num("ultraFoam", "Whitewater amount", Cost.HIGH, "Spawns that many times more foam, spray and bubble particles.", 0, 16, 0.25,
+			"How much foam, spray and bubbles Ultra water makes compared to normal realistic water.");
+		num("ultraFallSmoothing", "Falling water smoothing", Cost.LOW, "One extra pass over the surface grid each frame.", 0, 0.5, 0.01,
+			"How much the shape of falling water, pours over block edges and water down walls is smoothed top to bottom (in blocks), "
+				+ "so it is a smooth sheet instead of lumpy bobbles. Flat water and thin puddles are never changed. 0 is off.");
+		toggle("ultraSmoothWater", "Smooth water", Cost.LOW, "Three extra passes over the surface grid each frame.",
+			"Rounds off the whole Ultra water surface so it is smooth and glassy all over, like the small droplets are, instead of "
+				+ "showing the lumps of single particles. Thin films and drops are kept. How strong: Smooth water amount.");
+		num("ultraSmoothAmount", "Smooth water amount", Cost.LOW, "Bigger reaches further each pass.", 0.02, 0.5, 0.01,
+			"How far (in blocks) Smooth water evens out the surface. Bigger is smoother but rounds small details away.");
+		toggle("ultraSheets", "Thin falling sheets", Cost.LOW, "Finds the edges water pours over each frame and draws one strip per edge cell.",
+			"Water pouring over a block edge is drawn as one smooth, paper-thin curtain following its real falling arc (glassy at the edge, "
+				+ "streaks and ripples lower down, tearing into strands near the bottom) instead of falling particles breaking into blobs.");
+		num("ultraFilmDepth", "Thinnest water", Cost.NONE, "Thin water keeps moving, so it stays awake a little longer.", 0, 0.2, 0.005,
+			"How thin Ultra water may spread before it stops (blocks). Lower lets it run out into thinner sheets. The real limit is one "
+				+ "layer of simulated water, about 0.5 / Ultra resolution blocks, so very low values need a high resolution.");
+		num("ultraFoamBrightness", "Foam brightness", Cost.NONE, LOOK, 0, 1.5, 0.05,
+			"How bright Ultra foam and churned white water are. Lower keeps the same amount of foam but softer and less glaring.");
+		integer("ultraResolution", "Ultra resolution", Cost.EXTREME, "Cells per block for Ultra water only: 10 is about 4.6x the cells of 6, plus more substeps.", 1, 24,
+			"How finely Ultra Realistic Water is simulated. It is its own setting so normal realistic water stays fast. Changing it rebuilds every water body.");
+		num("ultraSwirl", "Swirl", Cost.LOW, "Two extra grid passes per substep.", 0, 2, 0.01,
+			"Puts back the small eddies and curls a grid loses, so pours, splashes and stirred water keep turning instead of going smooth. 0 is off.");
+		integer("ultraSolverIterations", "Ultra solver iterations", Cost.HIGH, "Each iteration is a few more GPU dispatches every substep.", 1, 40,
+			"Pressure solver rounds for Ultra water (the higher of this and Solver iterations is used). Keeps it from squishing or bulging.");
+		toggle("ultraOctree", "Octree cells (experimental)", Cost.MEDIUM, "Fewer, bigger cells deep inside the water; a different solver.",
+			"Cells deep inside Ultra water merge into 2x, 4x and 8x bigger ones, while the surface, walls, glass and anything in the water "
+				+ "keep the finest cells. The pressure solve uses the octree, and (with Octree particles) the deep water needs far fewer particles.");
+		integer("ultraOctreeIterations", "Octree solver iterations", Cost.HIGH, "Each iteration is one multigrid cycle (about 25 small GPU passes) every substep.", 1, 100,
+			"Pressure solver rounds when Octree cells are on. Too few and the water squishes or bulges.");
+		integer("ultraOctreeBand", "Octree fine band", Cost.LOW, "Wider = more fine cells = slower solve.", 1, 6,
+			"How many cells from the surface, blocks and entities stay at the finest size before cells start merging.");
+		toggle("ultraOctreeParticles", "Octree particles", Cost.NONE, "Saves time: fewer particles deep inside the water.",
+			"With Octree cells on: deep inside the water, groups of 8 particles merge into one that weighs as much as all of them, and "
+				+ "split again before they reach the surface, a wall or anything in the water, so what you see keeps every particle.");
+		toggle("ultraCaustics", "Caustics", Cost.MEDIUM, "Traces sun photons through the simulated water every frame.",
+			"The bright, moving net of light on the floor under sunlit water, made by the real simulated surface and its ripples.");
+		num("ultraCausticStrength", "Caustic strength", Cost.NONE, LOOK, 0, 2, 0.05,
+			"How strongly the focused and spread sunlight brightens and darkens the floor. 1 is physically even.");
+		integer("ultraCausticPhotons", "Caustic photons per block", Cost.HIGH, "Photons grow with the square of it.", 4, 96,
+			"How many sun photons are traced along one block. More gives sharper, less blotchy caustics.");
+		num("ultraRipples", "Ripples", Cost.NONE, LOOK, 0, 3, 0.05,
+			"Strength of the small wind ripples on Ultra water. They move at real wave speeds, so short and long ripples drift apart.");
+		num("ultraDispersion", "Colour dispersion", Cost.LOW, "Three refraction lookups per pixel instead of one.", 0, 8, 0.1,
+			"How much the water splits light into colours at edges, like a prism. 1 is real water (subtle); higher exaggerates it.");
+		num("ultraTurbidity", "Murkiness", Cost.NONE, LOOK, 0, 10, 0.1,
+			"How much floating fine dirt the water holds. 0 is perfectly clear, 1 is a clean lake, higher looks like a pond.");
 
 		category("Pressure solver");
 		integer("cgIterations", "Solver iterations", Cost.HIGH, "Each iteration is a few more GPU dispatches every substep.", 1, 30,
@@ -728,7 +818,9 @@ public final class WaterSettingsInfo {
 				+ "Off draws fluids over the finished pack image instead: no pack shadows or fog on them, but real refraction and reflections.");
 		toggle("debugWaterLayers", "Debug: show water layers", Cost.NONE, LOOK,
 			"Paints what the water passes drew in solid colours instead of shading it: green the sea's surface, blue placed realistic water, "
-				+ "yellow a surface hidden behind something in the depth buffer, magenta a fluid pixel without a material. For finding why water vanishes.");
+				+ "yellow a surface hidden behind something in the depth buffer, magenta a fluid pixel without a material. For finding why water vanishes. "
+				+ "With the Ultra height map on, that water is coloured by what drew it instead: green the height map's top, blue its "
+				+ "side faces, red particle blobs, yellow flying-water sheets.");
 		num("packWaterOpacity", "Water surface tint with packs", Cost.NONE, LOOK, 0, 1, 0.01,
 			"Inside a shader pack realistic water can't bend or reflect the pack's picture, so thin water would vanish. This much of the "
 				+ "surface is always tinted while a pack runs.");
@@ -810,6 +902,26 @@ public final class WaterSettingsInfo {
 			"Strength of the thin white fracture planes inside the ice.");
 		num("realisticIceRefraction", "Refraction", Cost.NONE, LOOK, 0, 2, 0.01,
 			"How strongly the ice bends what is seen through it.");
+
+		category("Glass");
+		toggle("glassShatter", "Glass shatters", Cost.LOW, "Each broken glass block adds a few dozen particles for some seconds.",
+			"Breaking glass, stained glass, glass panes or tinted glass throws out shards of that glass that tumble, bounce, "
+				+ "glint and lie on the ground for a while. Custom blocks always shatter with their own settings.");
+		toggle("glassShards3d", "3D shards", Cost.LOW, "Each shard is drawn as a small solid piece (about 18 faces instead of 1).",
+			"On: shards are real little 3D pieces of glass with thickness and shaded sides that tumble through the air and land "
+				+ "flat. Off: flat cut-outs like normal particles.");
+		integer("glassShards", "Shards per block", Cost.LOW, "More shards are more particles.", 0, 300,
+			"How many pieces one full glass block breaks into. Panes break into a third as many.");
+		num("glassShardSize", "Shard size", Cost.NONE, "Only how big they look.", 0.3, 3, 0.05,
+			"How big the shards of vanilla glass are. 1 is about a fingernail.");
+		num("glassShardLife", "Shards stay (seconds)", Cost.LOW, "Longer keeps more shards around.", 0.5, 300, 0.5,
+			"How long shards lie on the ground before they fade away.");
+		toggle("glassShardsForever", "Shards never vanish", Cost.LOW, "Shards pile up; the game keeps at most about 16000 particles.",
+			"Shards stay on the ground until you leave the world (or clear them with a left click if that is on).");
+		toggle("glassShardsClick", "Left click removes shards", Cost.NONE, "None.",
+			"Left click a shard to clear it away, one per click. While you aim at a shard the click goes to it, not the block behind.");
+		num("glassShardForce", "Shatter force", Cost.NONE, "None.", 0, 4, 0.05,
+			"How hard the shards fly apart. 0 drops them in place.");
 
 		category("Realistic grass");
 		toggle("realisticGrass", "Realistic grass", Cost.HIGH, "Every grass block near you is drawn as its own blades and simulated on the GPU.",
@@ -1117,17 +1229,79 @@ public final class WaterSettingsInfo {
 		num("steamLightShade", "Steam light shade", Cost.NONE, LOOK, 0, 1, 0.01,
 			"Brightness of the lightest points.");
 
+		category("Video export (ffmpeg)");
+		text("ffmpeg", "ffmpeg path", Cost.NONE, "Only used while /water render saves a video.",
+			"Full path to ffmpeg.exe (or the folder it is in) for /water render. Leave empty to look in the usual places. "
+				+ "Everything else about rendering is in /water render.");
+
 		category("Clip recording");
 		integer("renderMaxStepsPerFrame", "Max substeps per clip frame", Cost.HIGH, "Only while /water render records; higher makes recording slower but more accurate.", 1, 256,
 			"Upper limit on substeps per frame while recording a clip with /water render.");
-		text("ffmpeg", "ffmpeg path", Cost.NONE, "Only used when a clip finishes.",
-			"Full path to ffmpeg for /water render. Leave empty to look in the usual places.");
 		toggle("renderFreezeWorld", "Freeze world while recording", Cost.NONE, "Only while recording.",
 			"Stops the world ticking while a clip records, so mobs and time don't run ahead of the slowed-down simulation.");
 		toggle("renderSteadyPreview", "Steady preview", Cost.NONE, "Only while recording.",
 			"Paces the on-screen preview while recording so it plays as smooth slow motion instead of stuttering.");
 		num("renderCameraSmoothing", "Camera smoothing", Cost.NONE, "Only while recording.", 0, 1, 0.01,
 			"Seconds of smoothing on mouse look while recording, so pans in the clip come out even.");
+
+		category("Replay render");
+		toggle("replay30Fps", "30 fps video", Cost.NONE, "Only for replay renders; halves the frames to render.",
+			"Makes the replay video 30 frames per second instead of the frame rate below: half as many frames, so it renders "
+				+ "about twice as fast. Motion blur still smooths it.");
+		toggle("replayFastMemory", "Fast mode (VRAM only)", Cost.NONE, "Only for replay renders.",
+			"Off: when the water outgrows the graphics card's memory, the rest goes to system RAM and the replay keeps going, "
+				+ "but much slower. On: everything the simulation works through every step stays in the graphics card's memory, so "
+				+ "it stays fast; only buffers it barely touches (surface vertex numbers, slush crystals) go to system RAM to make room. "
+				+ "If the water still gets too big, the replay waits and then stops (the video up to there is saved).");
+		integer("replayFps", "Replay frames per second", Cost.NONE, "Only for replay renders.", 1, 240,
+			"Frame rate of the video a replay makes.");
+		integer("replaySamples", "Motion blur samples", Cost.EXTREME, "Only while a replay renders; each sample is a full extra frame.", 1, 64,
+			"Each video frame is the average of this many in-between frames, like a camera shutter: smooth motion blur on fast "
+				+ "water and softer edges. 1 turns it off.");
+		num("replayResolutionScale", "Replay water detail", Cost.EXTREME, "Only while a replay renders.", 1, 6, 0.25,
+			"How much finer the Ultra water simulation is during the replay than while you play (2 = twice as fine in every "
+				+ "direction, 8x the cells).");
+		integer("replayParticlesPerSide", "Replay particles per cell side", Cost.EXTREME, "Only while a replay renders.", 2, 4,
+			"Particles per cell side for Ultra water during the replay (4 = 64 per cell): finer splashes and thinner sheets.");
+		integer("replaySolverIterations", "Replay solver iterations", Cost.HIGH, "Only while a replay renders.", 1, 400,
+			"Pressure solver iterations for Ultra water during the replay: higher keeps the volume exact in big splashes.");
+		toggle("replayRayTrace", "Replay ray tracing", Cost.EXTREME, "Only while a replay renders.",
+			"Draws the replay with the ray-traced Ultra look (light bends through the real 3D water).");
+		integer("replayTraceSteps", "Replay ray steps", Cost.EXTREME, "Only while a replay renders.", 16, 2000,
+			"Steps per ray for the ray-traced look during the replay.");
+		num("replayPreroll", "Replay pre-roll", Cost.NONE, "Only while a replay renders.", 0, 30, 0.5,
+			"Seconds the water runs before the first frame is taken, so falls and streams are already flowing when the "
+				+ "video starts.");
+		toggle("replaySparseGrid", "Sparse water grid in replays", Cost.NONE, "Only while a replay renders; needs a GPU with sparse buffers.",
+			"Gives the replay's water grid memory only near the water instead of for its whole box, so water spread thin over a "
+				+ "wide floor needs far less memory at the same quality. Turn off if a replay looks wrong.");
+
+		category("Render keys");
+		text("renderKeyStartFinish", "Start / finish key", Cost.NONE, "",
+			"Key that starts a replay recording, and finishes and renders it when pressed again. Set it in /water render.");
+		text("renderKeyStop", "Stop / clear key", Cost.NONE, "",
+			"Key that throws the recording away, or stops a running render (the video so far is kept). Set it in /water render.");
+
+		category("On screen in renders");
+		toggle("renderProgressOnScreen", "Progress on screen", Cost.NONE, "Only while /water render works.",
+			"Shows frames done, render speed (frames per second, minute or hour) and time left in the corner of the window. "
+				+ "It is drawn after the frame is saved, so it is never in the video.");
+		toggle("renderShowChat", "Chat", Cost.NONE, "Only while /water render captures.",
+			"Shows the chat in rendered clips and replays (off keeps progress messages out of the video).");
+		toggle("renderShowHand", "Hand", Cost.NONE, "Only while /water render captures.",
+			"Shows your hand and the item you hold in rendered clips and replays.");
+		toggle("renderShowHotbar", "Hotbar", Cost.NONE, "Only while /water render captures.",
+			"Shows the hotbar, health, hunger, armour, air and experience bars in rendered clips and replays.");
+		toggle("renderShowCrosshair", "Crosshair", Cost.NONE, "Only while /water render captures.",
+			"Shows the crosshair in rendered clips and replays.");
+		toggle("renderShowEffects", "Effect icons", Cost.NONE, "Only while /water render captures.",
+			"Shows the potion effect icons in rendered clips and replays.");
+		toggle("renderShowBossBars", "Boss bars", Cost.NONE, "Only while /water render captures.",
+			"Shows boss bars in rendered clips and replays.");
+		toggle("renderShowScoreboard", "Scoreboard", Cost.NONE, "Only while /water render captures.",
+			"Shows the scoreboard sidebar in rendered clips and replays.");
+		toggle("renderShowMessages", "Titles and messages", Cost.NONE, "Only while /water render captures.",
+			"Shows titles, the action bar, subtitles and the player list in rendered clips and replays.");
 
 		category("Other");
 		for (String name : WaterSettings.fields().keySet()) {

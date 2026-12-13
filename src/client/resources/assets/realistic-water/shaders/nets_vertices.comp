@@ -62,7 +62,6 @@ void main() {
         }
     }
     if (mask == 0u || mask == 255u) {
-        VERTEXID_SET(id, 0xFFFFFFFFu);
         return;
     }
     vec3 sum = vec3(0.0);

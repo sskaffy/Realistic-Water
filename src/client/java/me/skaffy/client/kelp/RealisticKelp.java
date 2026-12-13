@@ -123,6 +123,13 @@ public final class RealisticKelp {
 		List<KelpSim.Body> bodies = new ArrayList<>();
 		AABB area = new AABB(cam.x - this.radius, lvl.getMinY(), cam.z - this.radius, cam.x + this.radius, lvl.getMaxY(), cam.z + this.radius);
 		for (Entity e : lvl.getEntities((Entity) null, area, e -> !e.isSpectator() && e.isPickable() || e == player)) {
+			if (WaterSettings.modelCollision && e instanceof net.minecraft.world.entity.LivingEntity living
+				&& me.skaffy.client.water.ModelShape.modelShaped(net.minecraft.client.Minecraft.getInstance(), living)) {
+				for (me.skaffy.client.water.ModelShape.Capsule c : me.skaffy.client.water.ModelShape.capsules(living, 1.0F, 0L, false)) {
+					bodies.add(new KelpSim.Body(c.ax(), c.ay(), c.az(), c.bx(), c.by(), c.bz(), c.vx() / 20.0, c.vy() / 20.0, c.vz() / 20.0, c.radius()));
+				}
+				continue;
+			}
 			AABB b = e.getBoundingBox();
 			bodies.add(new KelpSim.Body(b.minX, b.minY, b.minZ, b.maxX, b.maxY, b.maxZ, e.getX() - e.xOld, e.getY() - e.yOld, e.getZ() - e.zOld));
 		}

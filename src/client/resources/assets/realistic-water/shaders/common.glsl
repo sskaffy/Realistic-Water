@@ -97,7 +97,41 @@ layout(std140, set = 0, binding = 0) uniform Globals {
     vec4 liquidC;
     vec4 liquidD;
     vec4 liquidE;
+    vec4 ultraA;
+    vec4 ultraB;
+    vec4 ultraC;
+    vec4 ultraD;
+    vec4 ultraE;
+    vec4 ultraF;
 } G;
+
+bool ultraRegion() {
+    return G.ultraA.x > 0.5;
+}
+
+float particleMass(float w) {
+    return ultraRegion() && w >= 2.0 ? floor(w * 0.5) + 1.0 : 1.0;
+}
+
+float particleDryness(float w) {
+    return ultraRegion() && w >= 2.0 ? w - 2.0 * floor(w * 0.5) : w;
+}
+
+float particleTag(float mass, float dryness) {
+    return 2.0 * (mass - 1.0) + dryness;
+}
+
+float ultraFallWeight(vec3 velCells) {
+    if (!ultraRegion() || G.ultraE.y < 0.5) {
+        return 1.0;
+    }
+    float res = G.camGrid.w;
+    float downward = -velCells.y;
+    if (downward < 2.0 * res || downward < 1.5 * length(velCells.xz)) {
+        return 1.0;
+    }
+    return mix(1.0, 0.3, smoothstep(2.0 * res, 4.0 * res, downward));
+}
 
 #define SPLIT_FINE uint(G.split.x)
 #define SPLIT_VERTEX uint(G.split.y)
@@ -295,6 +329,8 @@ bool entIsBox(int e) { return G.ent[e * 3 + 2].w < -1e-4; }
 bool entIsContainer(int e) { return abs(G.ent[e * 3 + 2].w - 4.0) < 0.5; }
 bool entIsExtra(int e) { return abs(G.ent[e * 3 + 2].w - 5.0) < 0.5; }
 bool entIsPiston(int e) { return abs(G.ent[e * 3 + 2].w - 6.0) < 0.5; }
+bool entIsCapsule(int e) { return abs(G.ent[e * 3 + 2].w - 7.0) < 0.5; }
+bool entIsOutline(int e) { return abs(G.ent[e * 3 + 2].w - 8.0) < 0.5; }
 bool entIsBody(int e) { return entIsCell(e) || entIsBox(e) || entIsContainer(e); }
 
 struct Vessel {
@@ -395,8 +431,24 @@ bool insideVesselCavity(vec3 p) {
 bool entInside(int e, vec3 p, float pad, out vec3 surface, out vec3 normal) {
     surface = p;
     normal = vec3(0.0, 1.0, 0.0);
-    if (entIsPump(e) || entIsDrain(e) || entIsExtra(e)) {
+    if (entIsPump(e) || entIsDrain(e) || entIsExtra(e) || entIsOutline(e)) {
         return false;
+    }
+    if (entIsCapsule(e)) {
+        vec3 a = G.ent[e * 3].xyz;
+        vec3 ab = G.ent[e * 3 + 1].xyz - a;
+        float r = G.ent[e * 3].w + pad;
+        float t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+        vec3 c = a + ab * t;
+        vec3 d = p - c;
+        float l2 = dot(d, d);
+        if (l2 >= r * r) {
+            return false;
+        }
+        float l = sqrt(l2);
+        normal = l > 1e-5 ? d / l : vec3(0.0, 1.0, 0.0);
+        surface = c + normal * (r + 0.01);
+        return true;
     }
     if (entIsContainer(e)) {
         Vessel s = vesselOf(e);

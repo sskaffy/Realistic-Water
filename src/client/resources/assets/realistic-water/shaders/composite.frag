@@ -12,7 +12,25 @@ layout(std430, binding = 8) readonly buffer SlimeTex { int slimeTex[]; };
 #include "fluid_light.glsl"
 layout(binding = 10) uniform sampler2D foamSurfaceTex;
 layout(std430, binding = 11) readonly buffer SeaColors { uint seaColors[]; };
-layout(push_constant) uniform Push { vec4 area; float filterMat; float sea; float background; float debug; float colorMap; } pc;
+layout(push_constant) uniform Push { vec4 area; float filterMat; float sea; float background; float debug; float colorMap; float traced; } pc;
+layout(std430, binding = 12) readonly buffer Caustics { uint causticMap[]; };
+layout(std430, binding = 13) readonly buffer Traced { uvec2 traced[]; };
+
+vec4 tracedAt() {
+    if (pc.traced < 0.5) {
+        return vec4(0.0);
+    }
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    uvec2 v = traced[px.x + px.y * int(G.screen.x + 0.5)];
+    vec2 rg = unpackHalf2x16(v.x);
+    vec2 ba = unpackHalf2x16(v.y);
+    return vec4(rg, ba);
+}
+#include "ultra_water.glsl"
+bool gUltra = false;
+float gSheetT = -1.0;
+vec3 shadeFallSheet(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, vec2 bs);
+vec3 shadeUltraWater(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, float thickness, float vertical, vec2 bs);
 #define SEA_COLOR_CELLS 512
 const vec3 OCEAN_WATER = vec3(63.0, 118.0, 228.0) / 255.0;
 const float VANILLA_WATER_TEXTURE = 0.694;
@@ -387,6 +405,9 @@ vec3 shadeAboveWater(vec2 uv, vec3 n, float fd, float sceneDist, float ambient, 
     if (G.perfA.w > 0.5 && pc.sea < 0.5) {
         n = normalize(mix(n, upV, 0.75 * smoothstep(0.8, 0.97, dot(n, upV))));
     }
+    if (gUltra) {
+        return shadeUltraWater(uv, P, V, n, fd, footprint, thickness, vertical, bs);
+    }
     if (style2()) {
         gRippleLost = 0.0;
         return shadeStyle2Water(uv, P, V, n, fd, footprint, thickness, vertical, bs);
@@ -709,6 +730,409 @@ float foamLace(vec2 p, float coverage, float footprint) {
     return mix(0.55, wall, detail);
 }
 
+float ultraCaustic(vec3 world) {
+    if (G.ultraC.w < 0.5 || G.ultraA.z <= 0.0) {
+        return 1.0;
+    }
+    float tpb = G.ultraB.w;
+    int size = int(G.ultraC.y + 0.5);
+    float expected = max(G.ultraC.x, 1e-3);
+    vec2 t = world.xz * tpb - 0.5;
+    ivec2 b = ivec2(floor(t));
+    vec2 f = t - vec2(b);
+    float sum = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 c = ((b + o) % size + size) % size;
+        int i = (c.x + c.y * size) * 2;
+        uint v = causticMap[i];
+        uint hb = causticMap[i + 1];
+        float factor = 1.0;
+        if (hb != 0u && abs(uintBitsToFloat(hb) - 1024.0 - world.y) < 0.6) {
+            float wet = float(v & 0x3FFFFFu);
+            float dry = float(v >> 22) * 32.0;
+            if (dry < 0.5 * expected) {
+                factor = wet / expected;
+            }
+        }
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        sum += w * factor;
+    }
+    float sun = G.sunDir.w;
+    return max(mix(1.0, sum, clamp(G.ultraA.z, 0.0, 2.0) * sun), 0.0);
+}
+
+vec2 ultraUv(vec3 viewPos) {
+    vec4 c = G.proj * vec4(viewPos, 1.0);
+    return c.xy / c.w * 0.5 + 0.5;
+}
+
+vec3 underwaterMirror(vec3 P, vec3 V, vec3 n, vec3 deep) {
+    vec3 R = reflect(-V, n);
+    vec2 ruv = ultraUv(P + R * 3.0);
+    vec2 edge = min(ruv, 1.0 - ruv);
+    float onScreen = (P + R * 3.0).z < -0.05 ? smoothstep(0.0, 0.08, min(edge.x, edge.y)) : 0.0;
+    vec3 seen = behindAt(clamp(ruv, vec2(0.001), vec2(0.999)));
+    return mix(deep, mix(seen, deep, 0.35), onScreen);
+}
+
+vec2 ultraWakeSlope(vec3 rel, float footprint, out float foam) {
+    foam = 0.0;
+    vec2 slope = vec2(0.0);
+    float h = G.domainOrigin.w;
+    vec3 p = (rel - G.domainOrigin.xyz) / h;
+    float t = G.simB.z;
+    for (int e = 0; e < numEntities(); e++) {
+        if (entIsPump(e) || entIsDrain(e) || entIsBody(e) || entIsExtra(e) || entIsPiston(e) || entIsCapsule(e)) {
+            continue;
+        }
+        vec3 lo = entMin(e);
+        vec3 hi = entMax(e);
+        float reach = 0.35 / h;
+        if (p.y < lo.y - reach || p.y > hi.y + reach) {
+            continue;
+        }
+        vec2 near = clamp(p.xz, lo.xz, hi.xz);
+        vec2 away = (p.xz - near) * h;
+        float d = length(away);
+        if (d > 4.0) {
+            continue;
+        }
+        vec3 vel = entVel(e) * h;
+        float speed = length(vel.xz);
+        float amp = clamp(0.08 + speed / 3.0 + abs(vel.y) / 4.0, 0.0, 1.2);
+        vec2 radial = d > 1e-4 ? away / d : vec2(0.0);
+        float kRing = 6.2831853 / 0.3;
+        float wRing = sqrt(9.81 * kRing + 7.28e-5 * kRing * kRing * kRing);
+        float lambdaFade = smoothstep(1.8, 4.0, 0.3 / max(footprint, 1e-5));
+        float ring = exp(-d / 1.1) * smoothstep(0.0, 0.06, d) * lambdaFade;
+        slope += radial * (0.16 * amp * ring * cos(kRing * d - wRing * t));
+        foam += amp * smoothstep(0.3, 1.2, speed + abs(vel.y)) * exp(-d / 0.1) * 0.9;
+        if (speed > 0.4) {
+            vec2 dir = vel.xz / speed;
+            vec2 centre = 0.5 * (lo.xz + hi.xz) * h;
+            vec2 q = p.xz * h - centre;
+            float along = -dot(q, dir);
+            float side = dot(q, vec2(-dir.y, dir.x));
+            if (along > 0.0) {
+                float arm = exp(-pow((abs(side) - 0.354 * along) / (0.08 + 0.05 * along), 2.0)) * exp(-along / 5.0);
+                float kWake = 9.81 / max(speed * speed, 0.1);
+                kWake = clamp(kWake, 6.0, 40.0);
+                vec2 armNormal = normalize(vec2(-dir.y, dir.x) * sign(side) - dir * 0.354);
+                float fadeW = smoothstep(1.8, 4.0, 6.2831853 / kWake / max(footprint, 1e-5));
+                slope += armNormal * (0.12 * min(speed / 2.0, 1.0) * arm * fadeW * cos(kWake * along));
+                foam += 0.35 * arm * smoothstep(1.5, 4.0, speed) * exp(-along / 1.5);
+            }
+        }
+    }
+    return slope;
+}
+
+float gwHash(vec2 c) {
+    return float(hash(uint(int(c.x)) * 73856093u ^ uint(int(c.y)) * 19349663u)) * (1.0 / 4294967295.0);
+}
+
+vec3 gwNoised(vec2 x) {
+    vec2 i = floor(x);
+    vec2 f = x - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = gwHash(i);
+    float b = gwHash(i + vec2(1.0, 0.0));
+    float c = gwHash(i + vec2(0.0, 1.0));
+    float d = gwHash(i + vec2(1.0, 1.0));
+    float k = a - b - c + d;
+    return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * (vec2(b - a, c - a) + k * u.yx));
+}
+
+vec2 gwLayer(vec2 p, vec2 pan, float t, float footprint) {
+    vec2 g = vec2(0.0);
+    float freq = 1.0;
+    float amp = 1.0;
+    for (int o = 0; o < 4; o++) {
+        float fade = smoothstep(1.5, 4.0, 1.0 / (freq * max(footprint, 1e-5)));
+        if (fade <= 0.0) {
+            break;
+        }
+        g += amp * fade * gwNoised(p * freq + pan * t * (1.0 + 0.35 * float(o)) + float(o) * 17.31).yz;
+        freq *= 2.03;
+        amp *= 0.55;
+    }
+    return g;
+}
+
+vec2 gwSlope(vec2 xy, vec2 flow, float t, float footprint) {
+    vec2 a = gwLayer(xy * 1.7, normalize(vec2(0.6, 0.8)) * 0.55 + flow, t, footprint / 1.7);
+    vec2 b = gwLayer(mat2(0.8, -0.6, 0.6, 0.8) * xy * 3.3, normalize(vec2(-0.7, 0.4)) * 0.8 + flow * 1.6, t, footprint / 3.3);
+    return (a * 0.6 + b * 0.4) * 0.11 * max(G.ultraD.z, 0.0);
+}
+
+float gwCellEdge(vec2 p, float t) {
+    vec2 cell = floor(p);
+    float f1 = 9.0;
+    float f2 = 9.0;
+    for (int k = 0; k < 9; k++) {
+        vec2 c = cell + vec2(float(k % 3 - 1), float(k / 3 - 1));
+        float h = gwHash(c);
+        float h2 = gwHash(c + 31.7);
+        vec2 feature = c + 0.5 + 0.38 * vec2(sin(t * 0.9 + 6.2831853 * h), cos(t * 0.75 + 6.2831853 * h2));
+        float d = length(p - feature);
+        if (d < f1) {
+            f2 = f1;
+            f1 = d;
+        } else if (d < f2) {
+            f2 = d;
+        }
+    }
+    return f2 - f1;
+}
+
+float gwCaustic(vec2 xz, float t, float footprint) {
+    float a = smoothstep(0.16, 0.0, gwCellEdge(xz * 1.6, t));
+    float b = smoothstep(0.13, 0.0, gwCellEdge(mat2(0.6, -0.8, 0.8, 0.6) * xz * 2.4 + 7.0, t * 1.2));
+    float detail = 1.0 - smoothstep(0.08, 0.3, footprint * 2.4);
+    return (a * 0.7 + b * 0.5) * detail;
+}
+
+vec3 gwSky(vec3 d) {
+    float day = style2Day();
+    vec3 zenith = G.skyColor.rgb;
+    vec3 horizon = mix(G.fogColor.rgb, vec3(0.88, 0.94, 1.0), 0.6) * (0.08 + 0.92 * day);
+    vec3 c = mix(horizon, zenith, smoothstep(-0.02, 0.6, d.y));
+    vec3 sunW = normalize(mat3(G.invView) * G.sunDir.xyz);
+    float s = max(dot(normalize(d), sunW), 0.0);
+    c += vec3(1.0, 0.94, 0.82) * (0.2 * pow(s, 10.0) + 0.6 * pow(s, 150.0)) * G.sunDir.w;
+    return mix(horizon * vec3(0.5, 0.55, 0.5), c, smoothstep(-0.25, 0.0, d.y));
+}
+
+vec3 shadeGameWater(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, vec2 bs) {
+    vec3 rel = (G.invView * vec4(P, 1.0)).xyz;
+    vec3 world = G.misc.yzw + rel;
+    float t = G.simB.z;
+    vec3 nW = normalize(mat3(G.invView) * n);
+    float top = smoothstep(0.45, 0.85, abs(nW.y));
+    float stretched = footprint / max(abs(dot(n, V)), 0.05);
+
+    vec2 sTop = gwSlope(world.xz, vec2(0.0), t, stretched);
+    vec3 side = normalize(cross(vec3(0.0, 1.0, 0.0), nW) + vec3(1e-4, 0.0, 0.0));
+    vec2 sideXY = vec2(dot(world, side) * 1.3, world.y * 0.45);
+    vec2 sSide = gwSlope(sideXY, vec2(0.0, 2.2), t, stretched);
+    vec3 detailW = normalize(nW - vec3(sTop.x, 0.0, sTop.y) * top - (side * sSide.x + vec3(0.0, sSide.y, 0.0)) * (1.0 - top) * 1.3);
+    vec3 nd = normalize(mat3(G.view) * detailW);
+    if (dot(nd, V) > 0.03) {
+        n = nd;
+        nW = detailW;
+    }
+    float gwVertical = ultraVertical(normalize(mat3(G.invView) * n));
+    float gwSheetFoam = 0.0;
+    if (gwVertical > 0.01) {
+        vec3 sheetN = ultraSheetNormal(normalize(mat3(G.invView) * n));
+        float flowing = 1.0 - smoothstep(0.3, 0.75, thicknessAt(uv) * abs(dot(V, normalize(mat3(G.view) * sheetN))));
+        vec3 sn = ultraSheetDetail(sheetN, world, 0.9, flowing, t, stretched, gwSheetFoam);
+        gwSheetFoam *= gwVertical;
+        vec3 blended = normalize(mat3(G.view) * normalize(mix(normalize(mat3(G.invView) * n), sn, gwVertical)));
+        if (dot(blended, V) > 0.02) {
+            n = blended;
+            nW = normalize(mat3(G.invView) * n);
+        }
+    }
+    float NoV = clamp(dot(n, V), 0.0, 1.0);
+
+    float sceneDist = linearDepth(texture(sceneDepth, uv).r);
+    float depthStraight = max(sceneDist - fd, 0.0);
+    vec2 bend = n.xy * 0.045 * G.waterA.z / 0.15 * smoothstep(0.0, 0.6, depthStraight);
+    vec2 ruv = clamp(uv + bend, vec2(0.0), vec2(1.0));
+    float refrDist = linearDepth(texture(sceneDepth, ruv).r);
+    if (refrDist < fd + 0.02 || !readable(ruv)) {
+        ruv = uv;
+        refrDist = sceneDist;
+    }
+    float depth = clamp(refrDist - fd, 0.0, 96.0);
+    vec3 behind = behindAt(ruv);
+
+    vec3 light = vanillaLight(bs);
+    float sunLit = smoothstep(0.5, 0.95, bs.y) * G.sunDir.w;
+    float tint = clamp(G.ultraD.x, 0.0, 3.0);
+
+    vec3 floorWorld = G.misc.yzw + (G.invView * vec4(viewPosAt(ruv, refrDist), 1.0)).xyz;
+    float caustic = gwCaustic(floorWorld.xz, t, pixelFootprint(refrDist)) * sunLit * smoothstep(0.08, 0.6, depth) * exp(-0.25 * depth)
+        * clamp(G.ultraA.z / 0.6, 0.0, 3.0);
+    behind *= 1.0 + caustic * 1.4;
+
+    vec3 absorb = vec3(0.42, 0.085, 0.045) * tint;
+    vec3 deepColor = vec3(0.012, 0.22, 0.36) * light * (0.35 + 0.65 * style2Day()) * gSeaRatio;
+    float murk = 1.0 - exp(-0.45 * tint * depth);
+    vec3 body = mix(behind * exp(-absorb * depth), deepColor, murk);
+    body = mix(body, body * vec3(0.9, 1.0, 1.02), smoothstep(0.0, 0.05, depth));
+
+    vec3 Rv = reflect(-V, n);
+    vec3 Rw = (G.invView * vec4(Rv, 0.0)).xyz;
+    float hit;
+    vec3 ssr = traceReflection(P + n * 0.05, Rv, hit);
+    float skyVisible = smoothstep(0.0, 0.7, bs.y);
+    vec3 sky = gwSky(Rw) * skyVisible + light * 0.05 * (1.0 - skyVisible);
+    vec3 reflection = mix(sky, ssr, hit);
+    float F = 0.02 + 0.98 * pow(1.0 - NoV, 5.0);
+    F *= smoothstep(0.0, 0.04, depthStraight + 0.02);
+    vec3 color = mix(body, reflection, F);
+
+    vec3 L = normalize(G.sunDir.xyz);
+    if (G.sunDir.w > 0.0 && dot(n, L) > 0.0) {
+        vec3 H = normalize(L + V);
+        float NoH = max(dot(n, H), 0.0);
+        float FH = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+        float sharp = style2Lobe(0.06 + footprint * 0.2, NoH, FH, max(NoV, 0.05));
+        float soft = style2Lobe(0.25 + footprint * 0.2, NoH, FH, max(NoV, 0.05));
+        color += vec3(1.0, 0.95, 0.86) * (min(sharp, 80.0) * 0.55 + min(soft, 5.0) * 0.3) * sunLit;
+    }
+    if (gwSheetFoam > 0.01) {
+        color = mix(color, light * vec3(0.78, 0.82, 0.85) * clamp(G.ultraE.x, 0.0, 1.5), gwSheetFoam * 0.8);
+    }
+    return color;
+}
+
+vec3 shadeFallSheet(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, vec2 bs) {
+    float t = gSheetT;
+    vec3 rel = (G.invView * vec4(P, 1.0)).xyz;
+    vec3 world = G.misc.yzw + rel;
+    n = dot(n, V) < 0.0 ? -n : n;
+    vec3 nW = normalize(mat3(G.invView) * n);
+    float foam;
+    vec3 detail = ultraSheetDetail(nW, world, 9.8 * t * t, 1.0, G.simB.z, footprint, foam);
+    vec3 nd = normalize(mat3(G.view) * detail);
+    if (dot(nd, V) > 0.03) {
+        n = nd;
+    }
+    float NoV = clamp(dot(n, V), 0.0, 1.0);
+    float thick = 0.12 / (1.0 + 3.0 * t);
+
+    vec2 ruv = clamp(uv + n.xy * 0.02 * G.waterA.z / 0.15, vec2(0.0), vec2(1.0));
+    if (linearDepth(texture(sceneDepth, ruv).r) < fd || !readable(ruv)) {
+        ruv = uv;
+    }
+    vec3 absorb = mix(ULTRA_ABSORB, vec3(0.9, 0.3, 0.06), clamp(G.ultraD.x, 0.0, 3.0));
+    vec3 light = vanillaLight(bs);
+    vec3 through = behindAt(ruv) * exp(-absorb * thick * 4.0) + vec3(0.01, 0.05, 0.08) * light * clamp(G.ultraD.x, 0.0, 3.0) * 0.5;
+
+    vec3 Rv = reflect(-V, n);
+    vec3 Rw = (G.invView * vec4(Rv, 0.0)).xyz;
+    float hit;
+    vec3 ssr = traceReflection(P + n * 0.05, Rv, hit);
+    float skyVisible = smoothstep(0.0, 0.7, bs.y);
+    vec3 reflection = mix(gwSky(Rw) * skyVisible + light * 0.05 * (1.0 - skyVisible), ssr, hit);
+    float F = ultraFresnel(NoV, 1.0 / ULTRA_ETA);
+    vec3 color = mix(through, reflection, F);
+
+    vec3 L = normalize(G.sunDir.xyz);
+    float sunLit = smoothstep(0.5, 0.95, bs.y) * G.sunDir.w;
+    if (G.sunDir.w > 0.0 && dot(n, L) > 0.0) {
+        vec3 H = normalize(L + V);
+        float NoH = max(dot(n, H), 0.0);
+        float FH = 0.02 + 0.98 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+        float sharp = style2Lobe(0.07 + footprint * 0.2, NoH, FH, max(NoV, 0.05));
+        float soft = style2Lobe(0.28 + footprint * 0.2, NoH, FH, max(NoV, 0.05));
+        color += vec3(1.0, 0.95, 0.86) * (min(sharp, 60.0) * 0.5 + min(soft, 4.0) * 0.3) * sunLit;
+    }
+    if (foam > 0.01) {
+        color = mix(color, light * vec3(0.8, 0.84, 0.87) * clamp(G.ultraE.x, 0.0, 1.5), foam * 0.75);
+    }
+    return color;
+}
+
+vec3 shadeUltraWater(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, float thickness, float vertical, vec2 bs) {
+    vec4 rt = tracedAt();
+    if (rt.a > 0.5) {
+        return rt.rgb;
+    }
+    return shadeGameWater(uv, P, V, n, fd, footprint, bs);
+}
+
+vec3 shadeUltraPhysical(vec2 uv, vec3 P, vec3 V, vec3 n, float fd, float footprint, float thickness, float vertical, vec2 bs) {
+    vec3 rel = (G.invView * vec4(P, 1.0)).xyz;
+    vec3 world = G.misc.yzw + rel;
+    vec3 nW = normalize(mat3(G.invView) * n);
+    float stretched = footprint / max(abs(dot(n, V)), 0.02);
+    float onWater = smoothstep(0.015, 0.2, vertical);
+    float wakeFoam;
+    vec2 slope = ultraRippleSlope(world.xz, G.simB.z, stretched) * onWater + ultraWakeSlope(rel, stretched, wakeFoam) * smoothstep(0.005, 0.05, vertical);
+    vec3 rippled = ultraRippled(nW, slope);
+    vec3 nr = normalize(mat3(G.view) * rippled);
+    if (dot(nr, V) > 0.02) {
+        n = nr;
+    }
+    float NoV = dot(n, V);
+    if (NoV < 0.06) {
+        n = normalize(n + V * (0.06 - NoV));
+        NoV = dot(n, V);
+    }
+
+    float travel = clamp(thickness, 0.0, 3.0);
+    vec3 straightEnd = P - V * travel;
+    vec2 straightUv = ultraUv(straightEnd);
+    vec3 etas = mix(vec3(ULTRA_ETA), ULTRA_ETA_RGB, clamp(G.ultraB.x, 0.0, 8.0));
+    vec3 under;
+    vec2 centreUv = uv;
+    for (int c = 0; c < 3; c++) {
+        vec3 T = refract(-V, n, 1.0 / etas[c]);
+        vec2 ruv = uv + (ultraUv(P + T * travel) - straightUv) * G.waterA.z / 0.15;
+        ruv = clamp(ruv, vec2(0.0), vec2(1.0));
+        float keep = smoothstep(0.0, 0.4, linearDepth(texture(sceneDepth, ruv).r) - fd) * smoothstep(0.0, 0.04, thicknessAt(ruv));
+        ruv = mix(uv, ruv, keep);
+        if (c == 1) {
+            centreUv = ruv;
+        }
+        under[c] = behindAt(ruv)[c];
+    }
+    float refrDist = linearDepth(texture(sceneDepth, centreUv).r);
+    float path = clamp(thicknessAt(centreUv), 0.0, max(refrDist - fd, 0.0)) * G.waterA.y;
+
+    vec3 floorView = viewPosAt(centreUv, refrDist);
+    vec3 floorWorld = G.misc.yzw + (G.invView * vec4(floorView, 1.0)).xyz;
+    float lit = smoothstep(0.5, 0.95, bs.y) * smoothstep(0.08, 0.45, vertical);
+    under *= mix(1.0, ultraCaustic(floorWorld), lit);
+    float wet = G.shadeB.y * smoothstep(0.0, 0.03, path);
+    under = pow(max(under, vec3(0.0)), vec3(1.0 + wet)) * (1.0 - 0.15 * wet);
+    vec3 sigma = ultraExtinction();
+    float down = clamp(vertical, 0.0, 64.0);
+    vec3 transmitted = under * exp(-sigma * (path + down));
+    vec3 lightColor = vanillaLight(bs);
+    vec3 albedo = (sigma - ULTRA_ABSORB) / sigma;
+    vec3 inscatter = albedo * 0.35 * lightColor * (0.55 + 0.45 * style2Day()) * (1.0 - exp(-sigma * path * 2.0));
+    vec3 water = transmitted + inscatter * gSeaRatio;
+    if (G.compat.w > 0.0) {
+        water = mix(water, vec3(0.05, 0.35, 0.45) * lightColor, G.compat.w);
+    }
+
+    vec3 Rv = reflect(-V, n);
+    vec3 Rw = (G.invView * vec4(Rv, 0.0)).xyz;
+    float hit;
+    vec3 ssr = traceReflection(P + n * 0.05, Rv, hit);
+    float skyVisible = smoothstep(0.0, 0.7, bs.y);
+    vec3 sky = style2Sky(Rw) * skyVisible + max(vec3(0.015, 0.02, 0.025), lightColor * 0.05) * (1.0 - skyVisible);
+    vec3 reflection = mix(sky, ssr, hit);
+    float body = smoothstep(0.0, 0.03, thickness) * mix(0.4, 1.0, smoothstep(0.03, 0.5, thickness * max(NoV, 0.1)));
+    float F = ultraFresnel(NoV, 1.0 / ULTRA_ETA) * body;
+    vec3 color = mix(water, reflection, F);
+
+    vec3 L = normalize(G.sunDir.xyz);
+    if (dot(n, L) > 0.0 && G.sunDir.w > 0.0) {
+        vec3 H = normalize(L + V);
+        float NoH = max(dot(n, H), 0.0);
+        float FH = ultraFresnel(max(dot(V, H), 0.0), 1.0 / ULTRA_ETA);
+        float spread = footprint * 0.3 + length(slope) * 0.15;
+        float sharp = style2Lobe(0.07 + spread, NoH, FH, NoV);
+        float soft = style2Lobe(0.3 + spread, NoH, FH, NoV);
+        color += vec3(1.0, 0.95, 0.86) * (min(sharp, 120.0) * 0.5 + min(soft, 6.0) * 0.3) * G.sunDir.w * lit * body;
+    }
+
+    float churn = clamp(wakeFoam, 0.0, 0.85);
+    if (churn > 0.01) {
+        float lace = foamLace(world.xz * 1.3 + vec2(0.0, G.simB.z * 0.2), churn, footprint * 1.3);
+        color = mix(color, vec3(0.92, 0.95, 0.97) * lightColor, churn * mix(0.5, 1.0, lace));
+    }
+    return color;
+}
+
 vec3 shadeCustomClear(vec2 uv, vec3 n, float fd, float sceneDist, vec2 bs) {
     vec3 P = viewPosAt(uv, fd);
     vec3 V = normalize(-P);
@@ -756,7 +1180,7 @@ vec2 uv, vec3 n, float fd, vec3 deep) {
     float F;
     if (G.compat.y > 0.5) {
         if (sinT2 >= 1.0) {
-            return deep * 1.4;
+            return underwaterMirror(P, V, n, deep * 1.4);
         }
         F = 0.02 + 0.98 * pow(1.0 - sqrt(1.0 - sinT2), 5.0);
     } else {
@@ -764,7 +1188,7 @@ vec2 uv, vec3 n, float fd, vec3 deep) {
     }
     vec2 ruv = clamp(uv - n.xy * G.waterA.z * 0.6, vec2(0.0), vec2(1.0));
     vec3 above = behindAt(ruv);
-    return mix(above, deep * 1.4, F);
+    return mix(above, G.compat.y > 0.5 ? underwaterMirror(P, V, n, deep * 1.4) : deep * 1.4, F);
 }
 
 vec3 shadePixel(vec2 uv) {
@@ -856,6 +1280,41 @@ vec3 shadePixel(vec2 uv) {
     float ambient = G.skyColor.w;
     vec3 color = behindAt(uv);
     float outDepth = sceneDev;
+    gUltra = !lavaPass && pc.sea < 0.5 && hasFluid && matTagged && matId > 0.1 && matId < 0.5;
+    gSheetT = gUltra && matSample.a < -0.01 ? -matSample.a - 0.05 : -1.0;
+    if (underwater && !lavaPass && pc.sea < 0.5 && G.ultraA.w > 0.5) {
+        vec3 lightColor = vanillaLight(hasFluid && matTagged ? surfaceLight : vec2(0.0, 1.0));
+        vec3 sigma = ultraExtinction();
+        vec3 albedo = (sigma - ULTRA_ABSORB) / sigma;
+        vec3 deep = albedo * 0.35 * lightColor * (0.25 + 0.75 * style2Day()) + vec3(0.002, 0.008, 0.012) * lightColor;
+        float visible = min(sceneDist, 256.0);
+        if (hasFluid) {
+            vec3 P = viewPosAt(uv, fd);
+            vec3 V = normalize(-P);
+            vec3 n = g.xyz;
+            n = dot(n, V) < 0.0 ? -n : n;
+            vec3 world = G.misc.yzw + (G.invView * vec4(P, 1.0)).xyz;
+            vec3 nW = ultraRippled(normalize(mat3(G.invView) * n) * vec3(1.0, -1.0, 1.0), ultraRippleSlope(world.xz, G.simB.z, pixelFootprint(fd)));
+            n = normalize(mat3(G.view) * (nW * vec3(1.0, -1.0, 1.0)));
+            float F = ultraFresnel(max(dot(n, V), 0.0), ULTRA_ETA);
+            vec3 T = refract(-V, n, ULTRA_ETA);
+            vec2 ruv = clamp(uv + (ultraUv(P + T * 2.0) - ultraUv(P - V * 2.0)) * 0.5, vec2(0.0), vec2(1.0));
+            color = mix(behindAt(ruv), underwaterMirror(P, V, n, deep * 1.2), F);
+            visible = fd;
+            vec4 clip = G.proj * vec4(P, 1.0);
+            outDepth = clip.z / clip.w;
+        } else {
+            vec3 floorWorld = G.misc.yzw + (G.invView * vec4(viewPosAt(uv, sceneDist), 1.0)).xyz;
+            color *= ultraCaustic(floorWorld);
+        }
+        color = color * exp(-sigma * visible * 4.0 * G.misc.x) + deep * (1.0 - exp(-sigma * visible * 4.0 * G.misc.x));
+        if (foam.a > 1e-4) {
+            float coverage = min(1.0 - exp(-foam.a * G.foamA.y), 0.9);
+            color = mix(color, foam.rgb / foam.a * lightColor, coverage);
+        }
+        gDepth = outDepth;
+        return color;
+    }
     bool seaSurface = hasFluid && matTagged && matSample.a > 1.5;
     gSeaRough = seaSurface ? clamp(fract(matSample.a), 0.0, 0.9) : 0.0;
     float whitecap = seaSurface ? floor(matSample.a - 2.0 + 0.01) / 7.0 : 0.0;
@@ -879,7 +1338,12 @@ vec3 shadePixel(vec2 uv) {
             color = color * exp(-gAbsorb * visible * G.misc.x) + deep * (1.0 - exp(-fog * visible));
         }
     } else if (hasFluid) {
-        color = lavaPass ? shadeAboveLava(uv, g.xyz, fd, ambient) : shadeAboveWater(uv, g.xyz, fd, sceneDist, ambient, surfaceLight);
+        if (gSheetT >= 0.0) {
+            vec3 Ps = viewPosAt(uv, fd);
+            color = shadeFallSheet(uv, Ps, normalize(-Ps), g.xyz, fd, pixelFootprint(fd), surfaceLight);
+        } else {
+            color = lavaPass ? shadeAboveLava(uv, g.xyz, fd, ambient) : shadeAboveWater(uv, g.xyz, fd, sceneDist, ambient, surfaceLight);
+        }
         float frozen = !lavaPass && matTagged && !seaSurface ? matSample.a / 0.7 : 0.0;
         if (frozen > 0.01) {
             vec3 slush = frozen < 1.99 ? mix(color, shadeSlush(uv, g.xyz, fd, surfaceLight, min(frozen, 1.0), color), clamp(G.freezeC.x, 0.0, 1.0)) : color;
@@ -899,7 +1363,13 @@ vec3 shadePixel(vec2 uv) {
         color = mix(color, vec3(0.93, 0.96, 1.0) * lit * vanillaLight(surfaceLight), clamp(cover, 0.0, 0.95));
     }
 
-    if (foam.a > 1e-4) {
+    bool ultraFoam = foam.a > 1e-4 && !underwater && (gUltra || texture(foamSurfaceTex, uv).b > 0.5 * foam.a);
+    if (ultraFoam) {
+        vec3 foamLight = vanillaLight(hasFluid && matTagged ? surfaceLight : vec2(0.0, 1.0));
+        vec3 foamColor = foam.rgb / foam.a * clamp(0.35 + 0.75 * G.ultraE.x, 0.0, 1.3);
+        float cover = 1.0 - exp(-foam.a);
+        color = mix(color, min(foamColor, vec3(1.0)) * foamLight, cover);
+    } else if (foam.a > 1e-4) {
         vec3 foamColor = style2() && !lavaPass ? STYLE2_FOAM : foam.rgb / foam.a;
         float coverage = min(1.0 - exp(-foam.a * G.foamA.y), 0.9);
         vec4 foamSurface = texture(foamSurfaceTex, uv);

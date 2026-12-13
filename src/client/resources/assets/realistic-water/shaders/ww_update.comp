@@ -114,12 +114,16 @@ void main() {
     int above = countAt(c + ivec3(0, 1, 0)) + countAt(c + ivec3(0, 2, 0));
     vec3 g = G.gravityDt.xyz;
     float type;
-    if (float(n) < G.wwD.y || !inInnerBox(x)) {
+    float wasType = p.vel.w;
+    bool hold = ultraRegion();
+    float sprayBelow = G.wwD.y * (hold && wasType > 0.5 ? 0.6 : 1.0);
+    float bubbleAbove = G.wwD.z * (hold && wasType > 1.5 ? 0.6 : (hold && wasType > 0.5 ? 1.3 : 1.0));
+    if (float(n) < sprayBelow || !inInnerBox(x)) {
         type = 0.0;
         v += g * DT;
         v *= max(0.0, 1.0 - G.wwD.x * DT);
         life -= DT;
-    } else if (float(above) > G.wwD.z) {
+    } else if (float(above) > bubbleAbove) {
         type = 2.0;
         vec3 uf = sampleVel(x);
         v += -G.wwC.z * g * DT + G.wwC.w * (uf - v);
@@ -134,7 +138,7 @@ void main() {
     if (solidAt(xn)) {
         xn = x;
         v = vec3(0.0);
-        life -= type < 0.5 ? 1.0 : DT * 4.0;
+        life -= type < 0.5 ? (ultraRegion() ? max(DT * 4.0, life - 0.25) : 1.0) : DT * 4.0;
     }
     if (life <= 0.0 || any(lessThan(xn, vec3(0.0))) || any(greaterThanEqual(xn, vec3(NX, NY, NZ)))) {
         return;

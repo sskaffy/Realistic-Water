@@ -1,0 +1,35 @@
+#version 450
+
+#include "common.glsl"
+#include "omg.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 2) buffer MgType { uint mgType[]; };
+#include "omg_type.glsl"
+
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int k = pc.a.x;
+    int t = int(GID_U);
+    if (t >= omgCells(k)) {
+        return;
+    }
+    ivec3 C = omgCoord(k, t);
+    bool water = false;
+    bool allSolid = true;
+    for (int j = 0; j < 8; j++) {
+        ivec3 o = ivec3(j & 1, (j >> 1) & 1, j >> 2);
+        uint ty;
+        if (k == 1) {
+            ivec3 c = G.boxMin.xyz + C * 2 + o;
+            uint f = inBox(c) ? (cellFlags[cellIndex(c)] & 0xFFu) : CELL_AIR;
+            ty = f == CELL_FLUID ? OMG_WATER : f == CELL_SOLID ? OMG_SOLID : OMG_AIR;
+        } else {
+            ty = omgType(k - 1, C * 2 + o);
+        }
+        water = water || ty == OMG_WATER;
+        allSolid = allSolid && ty == OMG_SOLID;
+    }
+    mgType[omgIndex(k, C)] = water ? OMG_WATER : allSolid ? OMG_SOLID : OMG_AIR;
+}

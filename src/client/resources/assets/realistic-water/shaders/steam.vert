@@ -99,6 +99,10 @@ void main() {
     }
     vec2 bs = regionLightAt(p.pos.xyz + vec3(0.0, 0.5 * G.camGrid.w, 0.0));
     vec3 col = vec3(shade) * vanillaLight(bs);
+    if (G.liquidA.z > 1.5) {
+        // Player-made gas: its own colour, lit like steam, plus its glow.
+        col = G.liquidB.rgb * (0.55 + 0.45 * shade) * vanillaLight(bs) + G.liquidB.rgb * G.liquidA.y * 1.5;
+    }
     if (smoke) {
         col += vec3(1.0, 0.42, 0.1) * 0.55 * (1.0 - smoothstep(0.0, 0.4, t));
     }

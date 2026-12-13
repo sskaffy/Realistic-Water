@@ -1,0 +1,28 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer List { uint list[]; };
+layout(std430, binding = 4) readonly buffer R { float r[]; };
+layout(std430, binding = 5) writeonly buffer Z { float z[]; };
+#include "octree_ops.glsl"
+
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    uint t = GID_U;
+    if (t >= list[0]) {
+        return;
+    }
+    uint e = list[OCT_LIST + t];
+    int l = octLevelOf(e);
+    int idx = octIdxOf(e);
+    ivec3 C = octCoord(l, idx - octOffset(l));
+    float diag;
+    float off;
+    octStencil(l, C, diag, off);
+    z[idx] = diag > 0.0 ? intBitsToFloat(pc.a.x) * r[idx] / diag : 0.0;
+}

@@ -591,7 +591,8 @@ void main() {
     }
     vec3 x = p.pos.xyz;
     vec3 v = p.vel.xyz;
-    float tag = p.pos.w;
+    float mass = particleMass(p.pos.w);
+    float tag = particleDryness(p.pos.w);
     float rest = 0.0;
     float temp = p.vel.w;
     bool freezing = heatOn() && G.freezeA.z > 0.0;
@@ -611,9 +612,16 @@ void main() {
         float flip = G.simA.x;
         if (G.perfA.w > 0.5 && isWater()) {
             float blocksPerSecond = length(uNew) / G.camGrid.w;
-            flip *= mix(pow(0.9, DT * 60.0), 1.0, smoothstep(0.2, 1.2, blocksPerSecond));
+            float keep = G.simA.w > 0.0 ? G.simA.w : 0.9;
+            flip *= mix(pow(keep, DT * 60.0), 1.0, smoothstep(0.2, 1.2, blocksPerSecond));
         }
         v = mix(uNew, v + (uNew - uOld), flip);
+        vec3 dev = v - uNew;
+        float devMax = max(3.0 * G.camGrid.w, 0.5 * length(uNew));
+        float devLen = length(dev);
+        if (devLen > devMax) {
+            v = uNew + dev * (devMax / devLen);
+        }
         dx = DT * sampleVel(x + 0.5 * DT * uNew);
         if (!wasIce && !waterFilm(x, v, dx, tag)) {
             return;
@@ -691,6 +699,9 @@ void main() {
     }
     float dl = length(dx);
     float maxStep = maxSpeed * DT;
+    if (G.simB.w > 0.0) {
+        maxStep = min(maxStep, G.simB.w);
+    }
     if (dl > maxStep) {
         dx *= maxStep / dl;
     }
@@ -734,10 +745,14 @@ void main() {
     if (o >= uint(G.caps.x)) {
         return;
     }
-    DST_SET(o, Particle(vec4(xn, tag), vec4(v, isWater() ? temp : rest)));
-    uvec3 cell = uvec3(ivec3(floor(xn)) + AABB_BIAS);
-    uvec3 lo = uvec3(subgroupMin(cell.x), subgroupMin(cell.y), subgroupMin(cell.z));
-    uvec3 hi = uvec3(subgroupMax(cell.x), subgroupMax(cell.y), subgroupMax(cell.z));
+    DST_SET(o, Particle(vec4(xn, particleTag(mass, tag)), vec4(v, isWater() ? temp : rest)));
+    ivec3 xc = ivec3(floor(xn));
+    uvec3 cell = uvec3(xc + AABB_BIAS);
+    bool sizes = pc.b.w == 0 || inGrid(xc);
+    uvec3 cellLo = sizes ? cell : uvec3(0xFFFFFFFFu);
+    uvec3 cellHi = sizes ? cell : uvec3(0u);
+    uvec3 lo = uvec3(subgroupMin(cellLo.x), subgroupMin(cellLo.y), subgroupMin(cellLo.z));
+    uvec3 hi = uvec3(subgroupMax(cellHi.x), subgroupMax(cellHi.y), subgroupMax(cellHi.z));
     if (subgroupElect()) {
         atomicMin(counters[8], lo.x);
         atomicMin(counters[9], lo.y);

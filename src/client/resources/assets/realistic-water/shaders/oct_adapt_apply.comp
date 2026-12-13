@@ -1,0 +1,67 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Parts { Particle parts[]; };
+layout(std430, binding = 2) buffer PartsHi { Particle partsHi[]; };
+#define PART_AT(i) (uint(i) < SPLIT_PART ? parts[uint(i)] : partsHi[uint(i) - SPLIT_PART])
+#define PART_SET(i, v) { uint s_p = uint(i); if (s_p < SPLIT_PART) { parts[s_p] = (v); } else { partsHi[s_p - SPLIT_PART] = (v); } }
+layout(std430, binding = 3) buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 5) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 6) readonly buffer Bins { uint bins[]; };
+layout(std430, binding = 7) buffer Ords { uint ords[]; };
+#include "octree_ops.glsl"
+#include "oct_adapt.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    uint n = bins[0];
+    uint cap = uint(pc.a.y);
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        Particle p = PART_AT(i);
+        if (p.pos.w < 0.0 || any(isnan(p.pos.xyz))) {
+            continue;
+        }
+        ivec3 c = ivec3(floor(p.pos.xyz));
+        float mass = particleMass(p.pos.w);
+        bool splitAll = pc.a.w != 0;
+        if (mass <= 1.0) {
+            if (splitAll || !adaptMergeZone(c)) {
+                continue;
+            }
+            uint b = adaptBin(c);
+            uint k = atomicAdd(ords[1u + b], 1u);
+            uint total = bins[1u + b];
+            if (k % uint(MERGE_MASS) == 0u) {
+                float m = float(min(uint(MERGE_MASS), total - k));
+                p.pos.w = particleTag(m, 0.0);
+            } else {
+                p.pos.w = -1.0;
+            }
+            PART_SET(i, p);
+        } else if (splitAll || adaptSplitZone(c)) {
+            if (splitAll && !inBox(c)) {
+                c = clamp(c, G.boxMin.xyz, G.boxMax.xyz - 1);
+            }
+            uint extra = uint(mass) - 1u;
+            uint base = atomicAdd(counters[pc.a.x], extra);
+            uint fits = base >= cap ? 0u : min(extra, cap - base);
+            if (fits < extra) {
+                atomicAdd(counters[pc.a.x], uint(-int(extra - fits)));
+            }
+            uint seed = hash(i * 2654435761u + uint(pc.a.z));
+            for (uint j = 0u; j < fits; j++) {
+                seed = hash(seed + j * 40503u);
+                vec3 r = vec3(rand(seed), rand(seed), rand(seed));
+                Particle q = p;
+                q.pos = vec4(vec3(c) + 0.05 + 0.9 * r, 0.0);
+                PART_SET(base + j, q);
+            }
+            p.pos.w = particleTag(mass - float(fits), 0.0);
+            PART_SET(i, p);
+        }
+    }
+}

@@ -18,6 +18,13 @@ public abstract class GameRendererMixin {
 	@Final
 	private net.minecraft.client.renderer.Projection hudProjection;
 
+	@Inject(method = "renderItemInHand", at = @At("HEAD"), cancellable = true)
+	private void realisticWater$renderHidesHand(CallbackInfo ci) {
+		if (!me.skaffy.client.water.WaterSettings.renderShowHand && me.skaffy.client.water.ClipRecorder.get().isRecording()) {
+			ci.cancel();
+		}
+	}
+
 	@Inject(method = "renderItemInHand", at = @At("HEAD"))
 	private void realisticWater$beginHand(CallbackInfo ci) {
 		me.skaffy.client.jelly.GelItems.beginHand();

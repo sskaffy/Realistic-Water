@@ -69,5 +69,5 @@ void main() {
             a = phase * 0.7;
         }
     }
-    outMat = vec4(G.matA.x, regionLightAt(relToSim(rel + nWorld * 0.5)), a);
+    outMat = vec4(G.matA.x + (ultraRegion() ? 0.2 : 0.0), regionLightAt(relToSim(rel + nWorld * 0.5)), a);
 }

@@ -5,6 +5,8 @@ layout(std430, binding = 1) readonly buffer Static { uint staticSolid[]; };
 layout(std430, binding = 2) readonly buffer Count { int cellCount[]; };
 layout(std430, binding = 3) writeonly buffer Flags { uint cellFlags[]; };
 layout(std430, binding = 4) readonly buffer Heat { int cellHeat[]; };
+layout(std430, binding = 5) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
 
 bool iceCell(int i) {
     int n = cellCount[i];
@@ -12,11 +14,10 @@ bool iceCell(int i) {
 }
 
 void main() {
-    int bt = int(GID_U);
-    if (bt >= G.boxMin.w) {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
         return;
     }
-    ivec3 c = boxCell(bt);
     int i = cellIndex(c);
     uint t;
     if (staticSolid[i] != 0u) {

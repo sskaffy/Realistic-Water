@@ -44,6 +44,13 @@ final class SurfaceMesher implements AutoCloseable {
 	private final VkBuf blockMask;
 	private final VkBuf nearMask;
 	private boolean maskValid;
+	private final VkBuf wideMask;
+	private final VkBuf wideTmp;
+	private boolean wideValid;
+	private int maskBlocksX;
+	private int maskBlocksY;
+	private int maskBlocksZ;
+	private int @Nullable [] pendingReach;
 
 	private final ComputeProgram clear;
 	private final ComputeProgram zbSplat;
@@ -64,6 +71,10 @@ final class SurfaceMesher implements AutoCloseable {
 	private final ComputeProgram blockDilate;
 
 	SurfaceMesher(int nx, int ny, int nz, int subdivision) {
+		this(nx, ny, nz, subdivision, null);
+	}
+
+	SurfaceMesher(int nx, int ny, int nz, int subdivision, @Nullable SparseGrid sg) {
 		this.subdivision = subdivision;
 		long fine = (long) nx * subdivision * ny * subdivision * nz * subdivision;
 		if (fine > Integer.MAX_VALUE - 1_000_000L) {
@@ -77,24 +88,37 @@ final class SurfaceMesher implements AutoCloseable {
 		this.vertexCapacity = Math.clamp(this.fineCount / 6, 200_000, 3_000_000);
 		this.quadCapacity = this.vertexCapacity + this.vertexCapacity / 4;
 
-		this.accum = SplitBuf.device(this.fineCount, 4);
-		this.densA = SplitBuf.device(this.fineCount, 4);
-		this.densB = SplitBuf.device(this.fineCount, 4);
-		this.vertexId = SplitBuf.device(this.cubeCount, 4);
-		this.verts = VkBuf.device(this.vertexCapacity * 16L, 0);
-		this.quads = VkBuf.device(this.quadCapacity * 16L, 0);
-		this.meshCounters = VkBuf.device(64, VkBuf.INDIRECT);
-		long cells = (long) nx * ny * nz;
-		long keys = sortKeys(nx, ny, nz);
-		this.occupancy = VkBuf.device(keys * 4L, 0);
-		this.depthA = VkBuf.device(cells * 4L, 0);
-		this.depthB = VkBuf.device(cells * 4L, 0);
-		this.start = VkBuf.device(keys * 4L, 0);
-		this.cursor = VkBuf.device(keys * 4L, 0);
-		this.scanSums = VkBuf.device((keys / (SCAN_BLOCK - 1) + 16) * 4L, 0);
-		long blocks = (long) Math.ceilDiv(this.fx, 8) * Math.ceilDiv(this.fy, 8) * Math.ceilDiv(this.fz, 4);
-		this.blockMask = VkBuf.device(blocks * 4L, 0);
-		this.nearMask = VkBuf.device(blocks * 4L, 0);
+		if (sg != null) {
+			sg.subdivision(subdivision);
+		}
+		try {
+			int perPart = SplitBuf.perPart(4);
+			boolean share = me.skaffy.client.vk.ScratchArena.enabled && sg == null && (this.cubeCount <= perPart || this.fineCount > perPart);
+			this.accum = sg != null ? sg.fine(this.fineCount, false) : SplitBuf.device(share ? this.cubeCount : this.fineCount, 4);
+			this.densA = sg != null ? sg.fine(this.fineCount, false) : SplitBuf.device(this.fineCount, 4);
+			this.densB = sg != null ? sg.fine(this.fineCount, false) : SplitBuf.device(this.fineCount, 4);
+			this.vertexId = share ? this.accum : sg != null ? sg.fine(this.cubeCount, true) : SplitBuf.deviceCold(this.cubeCount, 4);
+			this.sharedVertexId = share;
+			this.verts = VkBuf.device(this.vertexCapacity * 16L, 0);
+			this.quads = VkBuf.device(this.quadCapacity * 16L, 0);
+			this.meshCounters = VkBuf.device(64, VkBuf.INDIRECT);
+			long cells = (long) nx * ny * nz;
+			long keys = sortKeys(nx, ny, nz);
+			this.occupancy = VkBuf.device(keys * 4L, 0);
+			this.depthA = VkBuf.device(cells * 4L, 0);
+			this.depthB = VkBuf.device(cells * 4L, 0);
+			this.start = VkBuf.device(keys * 4L, 0);
+			this.cursor = VkBuf.device(keys * 4L, 0);
+			this.scanSums = VkBuf.device((keys / (SCAN_BLOCK - 1) + 16) * 4L, 0);
+			long blocks = (long) Math.ceilDiv(this.fx, 8) * Math.ceilDiv(this.fy, 8) * Math.ceilDiv(this.fz, 4);
+			this.blockMask = VkBuf.device(blocks * 4L, 0);
+			this.nearMask = VkBuf.device(blocks * 4L, 0);
+			this.wideMask = VkBuf.device(blocks * 4L, 0);
+			this.wideTmp = VkBuf.device(blocks * 4L, 0);
+		} catch (RuntimeException | Error e) {
+			this.close();
+			throw e;
+		}
 
 		if (shared == null) {
 			int U = Desc.UBO;
@@ -105,7 +129,7 @@ final class SurfaceMesher implements AutoCloseable {
 				new ComputeProgram("nets_vertices.comp", U, S, S, S, S, S, S, S),
 				new ComputeProgram("nets_quads.comp", U, S, S, S, S, S, S),
 				new ComputeProgram("mesh_args.comp", U, S),
-				new ComputeProgram("sheet_fill.comp", U, S, S, S, S, S, S),
+				new ComputeProgram("sheet_fill.comp", U, S, S, S, S, S, S, S, S),
 				new ComputeProgram("zb_splat.comp", U, S, S, S, S, S),
 				new ComputeProgram("zb_field.comp", U, S, S, S, S),
 				new ComputeProgram("mesh_occupancy.comp", U, S, S, S, S),
@@ -115,10 +139,15 @@ final class SurfaceMesher implements AutoCloseable {
 				new ComputeProgram("mesh_bin.comp", U, S, S, S, S, S, S),
 				new ComputeProgram("zb_gather.comp", U, S, S, S, S, S, S, S, S),
 				new ComputeProgram("mesh_bin_total.comp", U, S, S, S),
-				new ComputeProgram("wall_fill.comp", U, S, S, S, S, S, S),
-				new ComputeProgram("mesh_block_dilate.comp", S, S)
+				new ComputeProgram("wall_fill.comp", U, S, S, S, S, S, S, S),
+				new ComputeProgram("mesh_block_dilate.comp", S, S),
+				new ComputeProgram("sheet_smooth.comp", U, S, S, S, S, S),
+				new ComputeProgram("fine_copy.comp", U, S, S, S, S, S),
+				new ComputeProgram("mesh_wide_mask.comp", U, S, S)
 			};
 		}
+		this.fineCopy = shared[18];
+		this.wideMaskBuild = shared[19];
 		this.clear = shared[0];
 		this.blur = shared[1];
 		this.netsVertices = shared[2];
@@ -136,7 +165,20 @@ final class SurfaceMesher implements AutoCloseable {
 		this.binTotal = shared[14];
 		this.wallFill = shared[15];
 		this.blockDilate = shared[16];
+		this.sheetSmooth = shared[17];
 	}
+
+	private final ComputeProgram sheetSmooth;
+	private final ComputeProgram fineCopy;
+	private final ComputeProgram wideMaskBuild;
+
+	private void copyFineBox(VkCommandBuffer cb, Desc ubo, SplitBuf from, SplitBuf to, int[] fineBox) {
+		this.fineCopy.bind(cb, ubo, from.part0(), to.part0(), from.part1(), to.part1(), Desc.ssbo(this.wideMask));
+		this.fineCopy.push(cb, this.wideValid ? 1 : 0);
+		this.fineCopy.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+	}
+
+	float radiusScale = 1.0F;
 
 	private static ComputeProgram[] shared;
 
@@ -171,19 +213,75 @@ final class SurfaceMesher implements AutoCloseable {
 
 	void build(VkCommandBuffer cb, Desc ubo, SplitBuf particles, VkBuf counters, int counterIndex, VkBuf dispatchArgs, VkBuf staticSolid,
 		VkBuf cellFlags, int[] fineBox, boolean fillSheets, @Nullable SplitBuf sortInto, int sortCounter) {
+		this.build(cb, ubo, particles, counters, counterIndex, dispatchArgs, staticSolid, cellFlags, fineBox, fillSheets, sortInto, sortCounter, 0);
+	}
+
+	void build(VkCommandBuffer cb, Desc ubo, SplitBuf particles, VkBuf counters, int counterIndex, VkBuf dispatchArgs, VkBuf staticSolid,
+		VkBuf cellFlags, int[] fineBox, boolean fillSheets, @Nullable SplitBuf sortInto, int sortCounter, int sheetRadius) {
+		this.build(cb, ubo, particles, counters, counterIndex, dispatchArgs, staticSolid, cellFlags, fineBox, fillSheets, sortInto, sortCounter, sheetRadius,
+			0);
+	}
+
+	int smoothRadius;
+
+	void build(VkCommandBuffer cb, Desc ubo, SplitBuf particles, VkBuf counters, int counterIndex, VkBuf dispatchArgs, VkBuf staticSolid,
+		VkBuf cellFlags, int[] fineBox, boolean fillSheets, @Nullable SplitBuf sortInto, int sortCounter, int sheetRadius, int flattenRadius) {
 		boolean wallFill = WaterSettings.wallFill && WaterSettings.wallFillReach > 0.0F;
 		boolean blurIntoB = wallFill && !fillSheets;
-		this.buildField(cb, ubo, particles, counters, counterIndex, dispatchArgs, fineBox, fillSheets, sortInto, sortCounter, blurIntoB);
+		int wallSpread = wallFill ? 4 * Math.max(1, Math.round(WaterSettings.wallFillReach * this.subdivision)) : 0;
+		int smooth = Math.max(0, this.smoothRadius);
+		int sideways = BLUR_REACH + (fillSheets ? SHEET_REACH : 0) + wallSpread + Math.max(0, flattenRadius) + smooth + 1;
+		this.pendingReach = new int[]{sideways, BLUR_REACH + wallSpread + Math.max(0, sheetRadius) + smooth + 1, sideways};
+		this.sheetSolids = staticSolid;
+		try {
+			this.buildField(cb, ubo, particles, counters, counterIndex, dispatchArgs, fineBox, fillSheets, sortInto, sortCounter, blurIntoB);
+		} finally {
+			this.pendingReach = null;
+		}
 		if (wallFill) {
 			int reach = Math.max(1, Math.round(WaterSettings.wallFillReach * this.subdivision));
 			if (!blurIntoB) {
-				this.densA.copyTo(cb, this.densB);
+				this.copyFineBox(cb, ubo, this.densA, this.densB, fineBox);
 				Vk.barrier(cb);
 			}
 			this.wallFill.bind(cb, ubo, this.densB.part0(), this.densA.part0(), Desc.ssbo(staticSolid), Desc.ssbo(cellFlags), this.densB.part1(),
-				this.densA.part1());
-			this.wallFill.push(cb, reach);
+				this.densA.part1(), Desc.ssbo(this.wideMask));
+			this.wallFill.push(cb, reach, this.wideValid ? 1 : 0);
 			this.wallFill.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+		}
+		if (sheetRadius > 0) {
+			this.sheetSmooth.bind(cb, ubo, this.densA.part0(), this.densB.part0(), this.densA.part1(), this.densB.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, sheetRadius, this.wideValid ? 1 : 0, 0);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+			this.copyFineBox(cb, ubo, this.densB, this.densA, fineBox);
+			Vk.barrier(cb);
+		}
+		if (flattenRadius > 0) {
+			this.sheetSmooth.bind(cb, ubo, this.densA.part0(), this.densB.part0(), this.densA.part1(), this.densB.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, flattenRadius, this.wideValid ? 1 : 0, 1);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+			this.sheetSmooth.bind(cb, ubo, this.densB.part0(), this.densA.part0(), this.densB.part1(), this.densA.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, flattenRadius, this.wideValid ? 1 : 0, 2);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+		}
+		if (smooth > 0) {
+			this.sheetSmooth.bind(cb, ubo, this.densA.part0(), this.densB.part0(), this.densA.part1(), this.densB.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, smooth, this.wideValid ? 1 : 0, 3);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+			this.sheetSmooth.bind(cb, ubo, this.densB.part0(), this.densA.part0(), this.densB.part1(), this.densA.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, smooth, this.wideValid ? 1 : 0, 4);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+			this.sheetSmooth.bind(cb, ubo, this.densA.part0(), this.densB.part0(), this.densA.part1(), this.densB.part1(), Desc.ssbo(this.wideMask));
+			this.sheetSmooth.push(cb, smooth, this.wideValid ? 1 : 0, 5);
+			this.sheetSmooth.dispatch(cb, ComputeProgram.groups(voxels(fineBox), 256), 1, 1);
+			Vk.barrier(cb);
+			this.copyFineBox(cb, ubo, this.densB, this.densA, fineBox);
 			Vk.barrier(cb);
 		}
 		int cubeGroups = ComputeProgram.groups(cubes(fineBox), 256);
@@ -203,6 +301,8 @@ final class SurfaceMesher implements AutoCloseable {
 		Vk.barrier(cb);
 	}
 
+	private @Nullable VkBuf sheetSolids;
+
 	void buildField(VkCommandBuffer cb, Desc ubo, SplitBuf particles, VkBuf counters, int counterIndex, VkBuf dispatchArgs, int[] fineBox,
 		boolean fillSheets, @Nullable SplitBuf sortInto, int sortCounter) {
 		this.buildField(cb, ubo, particles, counters, counterIndex, dispatchArgs, fineBox, fillSheets, sortInto, sortCounter, false);
@@ -215,7 +315,9 @@ final class SurfaceMesher implements AutoCloseable {
 		int cells = (fineBox[3] - fineBox[0]) / s * ((fineBox[4] - fineBox[1]) / s) * ((fineBox[5] - fineBox[2]) / s);
 		int keys = (int) sortKeys((fineBox[3] - fineBox[0]) / s, (fineBox[4] - fineBox[1]) / s, (fineBox[5] - fineBox[2]) / s);
 		boolean gather = WaterSettings.surfaceGather;
+		this.scratchClobbered = true;
 		this.maskValid = false;
+		this.wideValid = false;
 		this.meshCounters.fill(cb, 0);
 		if (gather || WaterSettings.surfaceInteriorSkip) {
 			this.occupancy.fill(cb, 0, (long) keys * 4L, 0);
@@ -250,12 +352,16 @@ final class SurfaceMesher implements AutoCloseable {
 		this.blur.push(cb, 2, 0, 1, mask);
 		this.blur.dispatch(cb, groups, 1, 1);
 		Vk.barrier(cb);
+		if (this.maskValid && this.pendingReach != null) {
+			this.buildWideMask(cb, ubo, this.pendingReach);
+		}
 
-		if (fillSheets) {
+		VkBuf solids = this.sheetSolids;
+		if (fillSheets && solids != null) {
 			for (int pass = 0; pass < 3; pass++) {
 				this.sheetFill.bind(cb, ubo, this.densA.part0(), this.densB.part0(), this.accum.part0(), this.densA.part1(), this.densB.part1(),
-					this.accum.part1());
-				this.sheetFill.push(cb, pass, 0, 0, 0, Program.f(WaterSettings.sheetSmoothing));
+					this.accum.part1(), Desc.ssbo(this.wideMask), Desc.ssbo(solids));
+				this.sheetFill.push(cb, pass, 0, 0, this.wideValid ? 1 : 0, Program.f(WaterSettings.sheetSmoothing));
 				this.sheetFill.dispatch(cb, groups, 1, 1);
 				Vk.barrier(cb);
 			}
@@ -275,7 +381,7 @@ final class SurfaceMesher implements AutoCloseable {
 		this.zbSplat.dispatchIndirect(cb, dispatchArgs, WaterRegion.ARGS_FLUID_DISPATCH);
 		Vk.barrier(cb);
 		this.zbField.bind(cb, ubo, Desc.ssbo(this.zb), this.densB.part0(), Desc.ssbo(this.depthA), this.densB.part1());
-		this.zbField.push(cb, 0, skip[1], 0, 0, Program.f(WaterSettings.surfaceRadius), Program.f(1.0F), Program.f(3.0F));
+		this.zbField.push(cb, 0, skip[1], 0, 0, Program.f(WaterSettings.surfaceRadius * this.radiusScale), Program.f(1.0F), Program.f(3.0F));
 		this.zbField.dispatch(cb, groups, 1, 1);
 		Vk.barrier(cb);
 	}
@@ -337,7 +443,7 @@ final class SurfaceMesher implements AutoCloseable {
 		int bz = Math.ceilDiv(fineBox[5] - fineBox[2], 4);
 		this.gather.bind(cb, ubo, target.part0(), Desc.ssbo(this.start), Desc.ssbo(this.occupancy), Desc.ssbo(this.depthA), this.densB.part0(),
 			Desc.ssbo(this.blockMask), this.densB.part1(), target.part1());
-		this.gather.push(cb, 0, 0, insideDepth, 0, Program.f(WaterSettings.surfaceKernel), Program.f(WaterSettings.surfaceRadius), Program.f(1.0F),
+		this.gather.push(cb, 0, 0, insideDepth, 0, Program.f(WaterSettings.surfaceKernel), Program.f(WaterSettings.surfaceRadius * this.radiusScale), Program.f(1.0F),
 			Program.f(3.0F), bx, by, bz, 0);
 		this.gather.dispatch(cb, bx * by * bz, 1, 1);
 		Vk.barrier(cb);
@@ -346,6 +452,29 @@ final class SurfaceMesher implements AutoCloseable {
 		this.blockDilate.dispatch(cb, ComputeProgram.groups((long) bx * by * bz, 256), 1, 1);
 		Vk.barrier(cb);
 		this.maskValid = true;
+		this.maskBlocksX = bx;
+		this.maskBlocksY = by;
+		this.maskBlocksZ = bz;
+	}
+
+	private static final int BLUR_REACH = 2;
+	private static final int SHEET_REACH = 6;
+
+	private void buildWideMask(VkCommandBuffer cb, Desc ubo, int[] reach) {
+		int bx = this.maskBlocksX;
+		int by = this.maskBlocksY;
+		int bz = this.maskBlocksZ;
+		int groups = ComputeProgram.groups((long) bx * by * bz, 256);
+		int[] blocks = {Math.ceilDiv(reach[0], 8), Math.ceilDiv(reach[1], 8), Math.ceilDiv(reach[2], 4)};
+		VkBuf[] from = {this.blockMask, this.wideMask, this.wideTmp};
+		VkBuf[] to = {this.wideMask, this.wideTmp, this.wideMask};
+		for (int axis = 0; axis < 3; axis++) {
+			this.wideMaskBuild.bind(cb, ubo, Desc.ssbo(from[axis]), Desc.ssbo(to[axis]));
+			this.wideMaskBuild.push(cb, axis, blocks[axis], axis == 0 ? 1 : 0, 1, bx, by, bz, 0);
+			this.wideMaskBuild.dispatch(cb, groups, 1, 1);
+			Vk.barrier(cb);
+		}
+		this.wideValid = true;
 	}
 
 	private int[] markInterior(VkCommandBuffer cb, Desc ubo, int cells) {
@@ -365,7 +494,27 @@ final class SurfaceMesher implements AutoCloseable {
 	}
 
 	int fineSplit() {
-		return this.accum.split;
+		return this.densA.split;
+	}
+
+	private final boolean sharedVertexId;
+
+	boolean scratchClobbered = true;
+
+	VkBuf[] scratchParents() {
+		List<VkBuf> out = new ArrayList<>(2);
+		if (this.sharedVertexId && !this.accum.isSplit() && !(this.accum.lo instanceof me.skaffy.client.vk.SparseBuf)) {
+			out.add(this.accum.lo);
+		}
+		if (!this.densB.isSplit() && !(this.densB.lo instanceof me.skaffy.client.vk.SparseBuf)) {
+			out.add(this.densB.lo);
+		}
+		out.add(this.occupancy);
+		out.add(this.depthA);
+		out.add(this.depthB);
+		out.add(this.start);
+		out.add(this.cursor);
+		return out.toArray(new VkBuf[0]);
 	}
 
 	int vertexSplit() {
@@ -375,7 +524,7 @@ final class SurfaceMesher implements AutoCloseable {
 	@Override
 	public void close() {
 		for (AutoCloseable c : new AutoCloseable[]{this.accum, this.densA, this.densB, this.zb, this.vertexId, this.verts, this.quads, this.meshCounters,
-			this.occupancy, this.depthA, this.depthB, this.start, this.cursor, this.scanSums, this.sorted, this.blockMask, this.nearMask}) {
+			this.occupancy, this.depthA, this.depthB, this.start, this.cursor, this.scanSums, this.sorted, this.blockMask, this.nearMask, this.wideMask, this.wideTmp}) {
 			if (c == null) {
 				continue;
 			}

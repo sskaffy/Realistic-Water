@@ -1,0 +1,18 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer List { uint list[]; };
+layout(std430, binding = 2) readonly buffer Z { float z[]; };
+layout(std430, binding = 3) buffer P { float p[]; };
+layout(std430, binding = 4) readonly buffer Scalars { float scalars[]; };
+
+void main() {
+    uint t = GID_U;
+    if (t >= list[0]) {
+        return;
+    }
+    int idx = octIdxOf(list[OCT_LIST + t]);
+    p[idx] = z[idx] + scalars[2] * p[idx];
+}

@@ -1,0 +1,85 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Vel { float vel[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) buffer Curl { vec4 curl[]; };
+layout(std430, binding = 4) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+bool fluidAt(ivec3 c) {
+    return inBox(c) && (cellFlags[cellIndex(c)] & 0xFFu) == CELL_FLUID;
+}
+
+vec3 centreVel(ivec3 c) {
+    return 0.5 * vec3(vel[faceIndex(0, c)] + vel[faceIndex(0, c + ivec3(1, 0, 0))],
+                      vel[faceIndex(1, c)] + vel[faceIndex(1, c + ivec3(0, 1, 0))],
+                      vel[faceIndex(2, c)] + vel[faceIndex(2, c + ivec3(0, 0, 1))]);
+}
+
+float curlMag(ivec3 c) {
+    return inBox(c) ? curl[cellIndex(c)].w : 0.0;
+}
+
+vec3 forceAt(ivec3 c) {
+    if (!fluidAt(c)) {
+        return vec3(0.0);
+    }
+    vec4 w = curl[cellIndex(c)];
+    if (w.w <= 1e-5) {
+        return vec3(0.0);
+    }
+    vec3 g = 0.5 * vec3(curlMag(c + ivec3(1, 0, 0)) - curlMag(c - ivec3(1, 0, 0)),
+                        curlMag(c + ivec3(0, 1, 0)) - curlMag(c - ivec3(0, 1, 0)),
+                        curlMag(c + ivec3(0, 0, 1)) - curlMag(c - ivec3(0, 0, 1)));
+    float gl = length(g);
+    if (gl <= 1e-6) {
+        return vec3(0.0);
+    }
+    return G.ultraA.y * cross(g / gl, w.xyz);
+}
+
+void pushFace(int comp, ivec3 f) {
+    ivec3 ca = f - axisVec(comp);
+    if (!fluidAt(ca) || !fluidAt(f)) {
+        return;
+    }
+    float push = 0.5 * (forceAt(ca)[comp] + forceAt(f)[comp]) * DT;
+    float cap = 0.25 * G.simB.x * DT;
+    vel[faceIndex(comp, f)] += clamp(push, -cap, cap);
+}
+
+void main() {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
+        return;
+    }
+    if (pc.a.x == 0) {
+        int i = cellIndex(c);
+        bool inner = fluidAt(c) && fluidAt(c + ivec3(1, 0, 0)) && fluidAt(c - ivec3(1, 0, 0)) && fluidAt(c + ivec3(0, 1, 0))
+            && fluidAt(c - ivec3(0, 1, 0)) && fluidAt(c + ivec3(0, 0, 1)) && fluidAt(c - ivec3(0, 0, 1));
+        if (!inner) {
+            curl[i] = vec4(0.0);
+            return;
+        }
+        vec3 xp = centreVel(c + ivec3(1, 0, 0));
+        vec3 xm = centreVel(c - ivec3(1, 0, 0));
+        vec3 yp = centreVel(c + ivec3(0, 1, 0));
+        vec3 ym = centreVel(c - ivec3(0, 1, 0));
+        vec3 zp = centreVel(c + ivec3(0, 0, 1));
+        vec3 zm = centreVel(c - ivec3(0, 0, 1));
+        vec3 w = 0.5 * vec3((yp.z - ym.z) - (zp.y - zm.y),
+                            (zp.x - zm.x) - (xp.z - xm.z),
+                            (xp.y - xm.y) - (yp.x - ym.x));
+        curl[i] = vec4(w, length(w));
+        return;
+    }
+    for (int comp = 0; comp < 3; comp++) {
+        pushFace(comp, c);
+        if (c[comp] == G.boxMax[comp] - 1) {
+            pushFace(comp, c + axisVec(comp));
+        }
+    }
+}

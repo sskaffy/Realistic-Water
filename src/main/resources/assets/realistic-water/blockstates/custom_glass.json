@@ -1,0 +1,13 @@
+{
+  "variants": {
+    "look=0": {"model": "realistic-water:block/custom_glass"},
+    "look=1": {"model": "realistic-water:block/custom_glass_1"},
+    "look=2": {"model": "realistic-water:block/custom_glass_2"},
+    "look=3": {"model": "realistic-water:block/custom_glass_3"},
+    "look=4": {"model": "realistic-water:block/custom_glass_4"},
+    "look=5": {"model": "realistic-water:block/custom_glass_5"},
+    "look=6": {"model": "realistic-water:block/custom_glass_6"},
+    "look=7": {"model": "realistic-water:block/custom_glass_7"},
+    "look=8": {"model": "realistic-water:block/custom_glass_8"}
+  }
+}

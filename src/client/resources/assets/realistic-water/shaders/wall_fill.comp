@@ -10,9 +10,19 @@ layout(std430, binding = 6) writeonly buffer DstHi { float dstHi[]; };
 #define DST_SET(i, v) { uint s_dst = uint(i); if (s_dst < SPLIT_FINE) { dst[s_dst] = (v); } else { dstHi[s_dst - SPLIT_FINE] = (v); } }
 layout(std430, binding = 3) readonly buffer Static { uint staticSolid[]; };
 layout(std430, binding = 4) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 7) readonly buffer WideMask { uint wideMask[]; };
+#include "fine_mask.glsl"
 layout(push_constant) uniform PC { ivec4 a; } pc;
 
 const ivec3 DIRS[6] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+
+uint solidKind(ivec3 p) {
+    ivec3 c = p / G.fine.w;
+    if (!all(greaterThanEqual(p, ivec3(0))) || !inGrid(c)) {
+        return 0u;
+    }
+    return staticSolid[cellIndex(c)];
+}
 
 bool solidFine(ivec3 p) {
     ivec3 c = p / G.fine.w;
@@ -65,6 +75,17 @@ float load(ivec3 p) {
     return inFine(p) ? SRC_AT(fineIndex(p)) : 0.0;
 }
 
+bool onFloor(ivec3 p) {
+    for (int j = 1; j <= 2 * G.fine.w; j++) {
+        if (solidFine(p - ivec3(0, j, 0))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const ivec3 FLAT[4] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+
 void main() {
     int t = int(GID_U);
     if (t >= G.fineBoxMin.w) {
@@ -72,10 +93,18 @@ void main() {
     }
     ivec3 bd = G.fineBoxMax.xyz - G.fineBoxMin.xyz;
     ivec3 p = G.fineBoxMin.xyz + ivec3(t % bd.x, (t / bd.x) % bd.y, t / (bd.x * bd.y));
+    if (pc.a.y != 0 && outsideWideMask(p)) {
+        return;
+    }
     int reach = pc.a.x;
+    int far = 2 * reach;
     float v = load(p);
-    if (!solidWithinReach(p, reach)) {
+    if (!solidWithinReach(p, far)) {
         DST_SET(fineIndex(p), v);
+        return;
+    }
+    if (solidKind(p) == 2u) {
+        DST_SET(fineIndex(p), 0.0);
         return;
     }
     if (solidFine(p)) {
@@ -96,6 +125,19 @@ void main() {
                 if (solidFine(p - DIRS[d] * k)) {
                     v = max(v, load(p + DIRS[d] * (reach - k + 1)));
                     break;
+                }
+            }
+        }
+        if (onFloor(p)) {
+            for (int d = 0; d < 4; d++) {
+                for (int k = 1; k <= far; k++) {
+                    if (solidFine(p - FLAT[d] * k)) {
+                        ivec3 src = p + FLAT[d] * (far - k + 1);
+                        if (onFloor(src)) {
+                            v = max(v, load(src));
+                        }
+                        break;
+                    }
                 }
             }
         }

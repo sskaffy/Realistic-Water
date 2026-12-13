@@ -1,0 +1,36 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Parts { Particle parts[]; };
+layout(std430, binding = 2) readonly buffer PartsHi { Particle partsHi[]; };
+#define PART_AT(i) (uint(i) < SPLIT_PART ? parts[uint(i)] : partsHi[uint(i) - SPLIT_PART])
+layout(std430, binding = 3) readonly buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 5) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 6) buffer Bins { uint bins[]; };
+#include "octree_ops.glsl"
+#include "oct_adapt.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    uint n = min(counters[pc.a.x], uint(pc.a.y));
+    if (GID_U == 0u) {
+        bins[0] = n;
+    }
+    if (pc.a.z != 0) {
+        return;
+    }
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += stride) {
+        Particle p = PART_AT(i);
+        if (p.pos.w < 0.0 || particleMass(p.pos.w) > 1.0 || any(isnan(p.pos.xyz))) {
+            continue;
+        }
+        ivec3 c = ivec3(floor(p.pos.xyz));
+        if (adaptMergeZone(c)) {
+            atomicAdd(bins[1u + adaptBin(c)], 1u);
+        }
+    }
+}

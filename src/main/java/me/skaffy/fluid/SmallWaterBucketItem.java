@@ -20,8 +20,15 @@ import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
 public class SmallWaterBucketItem extends BucketItem {
+	private final java.util.function.Supplier<BlockState> placed;
+
 	public SmallWaterBucketItem(FlowingFluid content, Properties properties) {
+		this(content, properties, () -> WaterSyncPayload.stateFor(8));
+	}
+
+	public SmallWaterBucketItem(FlowingFluid content, Properties properties, java.util.function.Supplier<BlockState> placed) {
 		super(content, properties);
+		this.placed = placed;
 	}
 
 	@Override
@@ -46,7 +53,7 @@ public class SmallWaterBucketItem extends BucketItem {
 		if (!level.isClientSide() && mayReplace && !blockState.liquid()) {
 			level.destroyBlock(pos, true);
 		}
-		if (!level.setBlock(pos, WaterSyncPayload.stateFor(8), 11) && !blockState.getFluidState().isSource()) {
+		if (!level.setBlock(pos, this.placed.get(), 11) && !blockState.getFluidState().isSource()) {
 			return false;
 		}
 		this.playEmptySound(user, level, pos);

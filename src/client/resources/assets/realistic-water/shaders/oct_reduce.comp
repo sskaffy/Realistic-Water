@@ -1,0 +1,43 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Partials { float partials[]; };
+layout(std430, binding = 2) buffer Scalars { float scalars[]; };
+layout(std430, binding = 3) readonly buffer List { uint list[]; };
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+shared float sdata[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n = list[1];
+    float s = 0.0;
+    for (uint i = t; i < n; i += 256u) {
+        s += partials[i];
+    }
+    sdata[t] = s;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        if (t < k) {
+            sdata[t] += sdata[t + k];
+        }
+        barrier();
+    }
+    if (t != 0u) {
+        return;
+    }
+    float sum = sdata[0];
+    if (pc.a.x == 0) {
+        scalars[0] = sum;
+        scalars[1] = 0.0;
+        scalars[2] = 0.0;
+    } else if (pc.a.x == 1) {
+        scalars[3] = sum;
+        scalars[1] = abs(sum) > 1e-30 ? scalars[0] / sum : 0.0;
+    } else {
+        scalars[2] = abs(scalars[0]) > 1e-30 ? sum / scalars[0] : 0.0;
+        scalars[0] = sum;
+    }
+}

@@ -1,0 +1,30 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) buffer List { uint list[]; };
+#include "octree_ops.glsl"
+
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int l = pc.a.x;
+    int t = int(GID_U);
+    if (t >= octCells(l)) {
+        return;
+    }
+    ivec3 C = octCoord(l, t);
+    bool leaf;
+    if (l == 0) {
+        leaf = octFineType(octFine(0, C)) == CELL_FLUID && !octOkAt(1, C >> 1);
+    } else {
+        leaf = octOk[octIndex(l, C)] != 0u && !(l + 1 < OCT_LEVELS && octOkAt(l + 1, C >> 1));
+    }
+    if (leaf) {
+        uint k = atomicAdd(list[0], 1u);
+        list[OCT_LIST + k] = octPack(l, octIndex(l, C));
+    }
+}

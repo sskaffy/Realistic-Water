@@ -9,22 +9,29 @@ layout(std430, binding = 2) writeonly buffer Count { int cellCount[]; };
 layout(std430, binding = 3) writeonly buffer Dens { int cellDens[]; };
 layout(std430, binding = 4) writeonly buffer WwCount { int wwCount[]; };
 layout(std430, binding = 5) writeonly buffer Heat { int cellHeat[]; };
+layout(std430, binding = 7) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
+
+void clearFace(int comp, ivec3 f) {
+    int i = faceIndex(comp, f);
+    ACCUM_SET(2 * i, 0);
+    ACCUM_SET(2 * i + 1, 0);
+}
 
 void main() {
-    int t = int(GID_U);
-    if (t < G.boxMin.w) {
-        int i = cellIndex(boxCell(t));
-        cellCount[i] = 0;
-        cellDens[i] = 0;
-        wwCount[i] = 0;
-        cellHeat[i] = 0;
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
         return;
     }
-    int comp;
-    ivec3 f;
-    if (boxFace(t - G.boxMin.w, comp, f)) {
-        int i = faceIndex(comp, f);
-        ACCUM_SET(2 * i, 0);
-        ACCUM_SET(2 * i + 1, 0);
+    int i = cellIndex(c);
+    cellCount[i] = 0;
+    cellDens[i] = 0;
+    wwCount[i] = 0;
+    cellHeat[i] = 0;
+    for (int comp = 0; comp < 3; comp++) {
+        clearFace(comp, c);
+        if (c[comp] == G.boxMax[comp] - 1) {
+            clearFace(comp, c + axisVec(comp));
+        }
     }
 }

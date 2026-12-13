@@ -6,6 +6,8 @@ layout(std430, binding = 1) readonly buffer MgFlags { uint mgFlags[]; };
 layout(std430, binding = 2) readonly buffer P { float p[]; };
 layout(std430, binding = 3) writeonly buffer Q { float q[]; };
 layout(std430, binding = 4) writeonly buffer Partials { float partials[]; };
+layout(std430, binding = 5) readonly buffer TileList { uint tiles[]; };
+#include "mg_tiles.glsl"
 
 #define X_OF(j) p[j]
 #include "mg_ops.glsl"
@@ -13,10 +15,9 @@ layout(std430, binding = 4) writeonly buffer Partials { float partials[]; };
 shared float sdata[256];
 
 void main() {
-    int t = int(GID_U);
     float v = 0.0;
-    if (t < G.boxMin.w) {
-        ivec3 c = boxCell(t);
+    ivec3 c;
+    if (tileCell(int(GID_U), c)) {
         int i = cellIndex(c);
         if (mgFlags[i] == CELL_FLUID) {
             float aq = applyA(c, i, pc.dims, 0);

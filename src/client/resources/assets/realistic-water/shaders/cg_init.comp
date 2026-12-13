@@ -6,16 +6,17 @@ layout(std430, binding = 1) readonly buffer MgFlags { uint mgFlags[]; };
 layout(std430, binding = 2) readonly buffer B { float b[]; };
 layout(std430, binding = 3) readonly buffer X { float x[]; };
 layout(std430, binding = 4) writeonly buffer R { float r[]; };
+layout(std430, binding = 5) readonly buffer TileList { uint tiles[]; };
+#include "mg_tiles.glsl"
 
 #define X_OF(j) x[j]
 #include "mg_ops.glsl"
 
 void main() {
-    int t = int(GID_U);
-    if (t >= G.boxMin.w) {
+    ivec3 c;
+    if (!tileCell(int(GID_U), c)) {
         return;
     }
-    ivec3 c = boxCell(t);
     int i = cellIndex(c);
     r[i] = mgFlags[i] == CELL_FLUID ? b[i] - applyA(c, i, pc.dims, 0) : 0.0;
 }

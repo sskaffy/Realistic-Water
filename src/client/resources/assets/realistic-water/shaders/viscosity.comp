@@ -7,6 +7,8 @@ layout(std430, binding = 4) buffer ScratchHi { float scratchHi[]; };
 #define SCRATCH_AT(i) (uint(i) < SPLIT_ACCUM ? scratch[uint(i)] : scratchHi[uint(i) - SPLIT_ACCUM])
 #define SCRATCH_SET(i, v) { uint s_scratch = uint(i); if (s_scratch < SPLIT_ACCUM) { scratch[s_scratch] = (v); } else { scratchHi[s_scratch - SPLIT_ACCUM] = (v); } }
 layout(std430, binding = 3) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 5) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
 layout(push_constant) uniform PC { ivec4 a; vec4 b; } pc;
 
 const ivec3 NB[6] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 1, 0), ivec3(0, -1, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
@@ -28,12 +30,7 @@ float guess(int j) {
     return pc.a.x < 0 ? vel[j] : SCRATCH_AT(pc.a.x + j);
 }
 
-void main() {
-    int comp;
-    ivec3 f;
-    if (!boxFace(int(GID_U), comp, f)) {
-        return;
-    }
+void doFace(int comp, ivec3 f) {
     int i = faceIndex(comp, f);
     float u0 = vel[i];
     float result = u0;
@@ -55,5 +52,18 @@ void main() {
         vel[i] = result;
     } else {
         SCRATCH_SET(pc.a.y + i, result);
+    }
+}
+
+void main() {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
+        return;
+    }
+    for (int comp = 0; comp < 3; comp++) {
+        doFace(comp, c);
+        if (c[comp] == G.boxMax[comp] - 1) {
+            doFace(comp, c + axisVec(comp));
+        }
     }
 }

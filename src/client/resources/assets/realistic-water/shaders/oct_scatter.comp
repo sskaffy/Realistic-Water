@@ -1,0 +1,42 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer X { float x[]; };
+layout(std430, binding = 4) buffer Pressure { float pressure[]; };
+#include "octree_ops.glsl"
+
+void main() {
+    int t = int(GID_U);
+    ivec3 d = boxDims();
+    if (t >= d.x * d.y * d.z) {
+        return;
+    }
+    ivec3 c = boxCell(t);
+    if (octFineType(c) != CELL_FLUID) {
+        return;
+    }
+    int l = octLeafLevel(c);
+    if (l == 0) {
+        pressure[cellIndex(c)] = x[octIndex(0, c - G.boxMin.xyz)];
+        return;
+    }
+    float s = float(1 << l);
+    ivec3 C = octOf(c, l);
+    float own = x[octIndex(l, C)];
+    vec3 q = (vec3(c - G.boxMin.xyz) + 0.5) / s - 0.5;
+    ivec3 b = ivec3(floor(q));
+    vec3 f = q - vec3(b);
+    float sum = 0.0;
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        ivec3 D = b + o;
+        float v = octIn(l, D) ? x[octIndex(l, D)] : own;
+        vec3 w = mix(1.0 - f, f, vec3(o));
+        sum += w.x * w.y * w.z * v;
+    }
+    pressure[cellIndex(c)] = sum;
+}

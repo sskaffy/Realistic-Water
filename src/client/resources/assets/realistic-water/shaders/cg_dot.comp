@@ -4,15 +4,17 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 1) readonly buffer U { float u[]; };
 layout(std430, binding = 2) readonly buffer V { float v[]; };
 layout(std430, binding = 3) writeonly buffer Partials { float partials[]; };
+layout(std430, binding = 4) readonly buffer TileList { uint tiles[]; };
+#include "mg_tiles.glsl"
 
 shared float sdata[256];
 
 void main() {
-    int bt = int(GID_U);
     uint t = gl_LocalInvocationID.x;
     float prod = 0.0;
-    if (bt < G.boxMin.w) {
-        int i = cellIndex(boxCell(bt));
+    ivec3 c;
+    if (tileCell(int(GID_U), c)) {
+        int i = cellIndex(c);
         prod = u[i] * v[i];
     }
     sdata[t] = prod;

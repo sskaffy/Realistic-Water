@@ -1,0 +1,76 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 2) readonly buffer Static { uint staticSolid[]; };
+layout(std430, binding = 3) readonly buffer Vel { float vel[]; };
+layout(std430, binding = 4) readonly buffer Count { int cellCount[]; };
+layout(std430, binding = 5) buffer Lips { uint drawVertices; uint drawInstances; uint drawFirstVertex; uint drawFirstInstance; vec4 lips[]; };
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+bool solid(ivec3 c) {
+    return inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
+
+bool fluid(ivec3 c) {
+    return inBox(c) && (cellFlags[cellIndex(c)] & 0xFFu) == CELL_FLUID;
+}
+
+const ivec3 DIRS[4] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+
+void main() {
+    int bt = int(GID_U);
+    if (bt >= G.boxMin.w) {
+        return;
+    }
+    ivec3 c = boxCell(bt);
+    if (!fluid(c) || !solid(c - ivec3(0, 1, 0))) {
+        return;
+    }
+    float res = G.camGrid.w;
+    for (int k = 0; k < 4; k++) {
+        ivec3 d = DIRS[k];
+        ivec3 n = c + d;
+        if (!inGrid(n) || solid(n) || fluid(n) || solid(n - ivec3(0, 1, 0))) {
+            continue;
+        }
+        int comp = d.x != 0 ? 0 : 2;
+        ivec3 f = d[comp] > 0 ? n : c;
+        float run = vel[faceIndex(comp, f)] * float(d[comp]);
+        if (run < 0.15 * res) {
+            continue;
+        }
+        int depth = 1;
+        for (; depth < 24 && fluid(c + ivec3(0, depth, 0)); depth++) {
+        }
+        vec3 p0 = vec3(c) + vec3(0.5) + vec3(d) * 0.5;
+        p0.y = float(c.y) + 0.5 * float(depth);
+        float gy = G.gravityDt.y;
+        float tEnd = 0.0;
+        float bottom = float(c.y) - 0.5;
+        for (int s = 1; s <= 160; s++) {
+            float t = float(s) * 0.015;
+            vec3 p = p0 + vec3(d) * (run * t) + vec3(0.0, 0.5 * gy * t * t, 0.0);
+            ivec3 q = ivec3(floor(p));
+            tEnd = t;
+            if (!inGrid(q) || solid(q)) {
+                break;
+            }
+            if (p.y < bottom && inBox(q) && float(cellCount[cellIndex(q)]) >= 0.5 * G.simA.y && fluid(q)) {
+                break;
+            }
+        }
+        if (tEnd < 0.04) {
+            continue;
+        }
+        uint o = atomicAdd(drawInstances, 1u);
+        if (o >= uint(pc.a.x)) {
+            atomicMin(drawInstances, uint(pc.a.x));
+            return;
+        }
+        lips[o * 3u] = vec4(p0, float(depth));
+        lips[o * 3u + 1u] = vec4(float(d.x), float(d.z), run, tEnd);
+        lips[o * 3u + 2u] = vec4(0.0);
+    }
+}

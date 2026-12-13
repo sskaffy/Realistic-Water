@@ -1,0 +1,58 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Vel { float vel[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer Pressure { float pressure[]; };
+layout(std430, binding = 4) writeonly buffer Valid { uint valid[]; };
+layout(std430, binding = 5) readonly buffer SimTiles { uint simTiles[]; };
+layout(std430, binding = 6) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 7) readonly buffer X { float x[]; };
+#include "sim_tiles.glsl"
+#include "octree_ops.glsl"
+
+void doFace(int comp, ivec3 f) {
+    int i = faceIndex(comp, f);
+    ivec3 ca = f - axisVec(comp);
+    uint ta = octFineType(ca);
+    uint tb = octFineType(f);
+    if (ta == CELL_SOLID || tb == CELL_SOLID) {
+        valid[i] = 1u;
+        return;
+    }
+    if (ta == CELL_FLUID && tb == CELL_FLUID) {
+        int la = octLeafLevel(ca);
+        int lb = octLeafLevel(f);
+        ivec3 A = octOf(ca, la);
+        ivec3 B = octOf(f, lb);
+        if (la == lb && A == B) {
+            vel[i] -= pressure[cellIndex(f)] - pressure[cellIndex(ca)];
+        } else {
+            float d = 0.5 * float((1 << la) + (1 << lb));
+            vel[i] -= (x[octIndex(lb, B)] - x[octIndex(la, A)]) / d;
+        }
+        valid[i] = 1u;
+    } else if (ta == CELL_FLUID || tb == CELL_FLUID) {
+        float pa = ta == CELL_FLUID ? pressure[cellIndex(ca)] : 0.0;
+        float pb = tb == CELL_FLUID ? pressure[cellIndex(f)] : 0.0;
+        vel[i] -= pb - pa;
+        valid[i] = 1u;
+    } else {
+        valid[i] = 0u;
+    }
+}
+
+void main() {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
+        return;
+    }
+    for (int comp = 0; comp < 3; comp++) {
+        doFace(comp, c);
+        if (c[comp] == G.boxMax[comp] - 1) {
+            doFace(comp, c + axisVec(comp));
+        }
+    }
+}

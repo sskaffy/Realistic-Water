@@ -1,0 +1,155 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 1) readonly buffer Raw { vec4 raw[]; };
+layout(std430, binding = 2) buffer Smoothed { vec4 smoothed[]; };
+layout(std430, binding = 3) readonly buffer Static { uint staticSolid[]; };
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+vec4 rawAt(ivec2 q, ivec3 bd) {
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, bd.xz))) {
+        return vec4(-1.0);
+    }
+    return raw[uint(q.x + q.y * bd.x) * 2u];
+}
+
+bool borrow(ivec2 c, ivec3 bd, out vec4 a, out vec4 b) {
+    int reach = max(2, int(G.camGrid.w * 0.25 + 0.5));
+    const ivec2 DIRS[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    float sum = 0.0;
+    float n = 0.0;
+    float floorY = 1e9;
+    vec4 from = vec4(0.0);
+    for (int d = 0; d < 4; d++) {
+        for (int k = 1; k <= reach; k++) {
+            vec4 q = rawAt(c + DIRS[d] * k, bd);
+            if (q.x >= 0.0) {
+                sum += q.x;
+                n += 1.0;
+                uint qi = uint((c + DIRS[d] * k).x + (c + DIRS[d] * k).y * bd.x) * 2u;
+                float f = raw[qi + 1u].x;
+                if (f < floorY) {
+                    floorY = f;
+                    from = raw[qi + 1u];
+                }
+                break;
+            }
+        }
+    }
+    if (n < 1.0) {
+        return false;
+    }
+    float height = sum / n;
+    ivec2 g = G.boxMin.xz + c;
+    int y0 = int(floorY);
+    int y1 = int(ceil(height)) - 1;
+    if (y1 < y0) {
+        return false;
+    }
+    int openFrom = y1 + 1;
+    for (int y = y1; y >= y0; y--) {
+        ivec3 cell = ivec3(g.x, y, g.y);
+        if (inGrid(cell) && staticSolid[cellIndex(cell)] != 0u) {
+            break;
+        }
+        openFrom = y;
+    }
+    if (openFrom > y1 || height - float(openFrom) < 0.25) {
+        return false;
+    }
+    bool nearWall = false;
+    for (int d = 0; d < 4 && !nearWall; d++) {
+        for (int k = 1; k <= reach; k++) {
+            ivec3 q = ivec3(g.x, y1, g.y) + ivec3(DIRS[d].x * k, 0, DIRS[d].y * k);
+            if (inGrid(q) && staticSolid[cellIndex(q)] != 0u) {
+                nearWall = true;
+                break;
+            }
+        }
+    }
+    if (!nearWall) {
+        return false;
+    }
+    const ivec3 SIDES[4] = ivec3[](ivec3(1, 0, 0), ivec3(-1, 0, 0), ivec3(0, 0, 1), ivec3(0, 0, -1));
+    float blocked = 0.0;
+    ivec3 top = ivec3(g.x, y1, g.y);
+    for (int k = 0; k < 4; k++) {
+        ivec3 q = top + SIDES[k];
+        if (inGrid(q) && staticSolid[cellIndex(q)] == 1u) {
+            blocked += float(1 << k);
+        }
+    }
+    a = vec4(height, (height - float(openFrom)) * G.domainOrigin.w, 0.0, 0.0);
+    b = vec4(float(openFrom), from.y, from.z, blocked);
+    return true;
+}
+
+void main() {
+    ivec3 bd = G.boxMax.xyz - G.boxMin.xyz;
+    int t = int(GID_U);
+    if (t >= bd.x * bd.z) {
+        return;
+    }
+    ivec2 c = ivec2(t % bd.x, t / bd.x);
+    uint o = uint(t) * 2u;
+    vec4 a = raw[o];
+    vec4 b = raw[o + 1u];
+    vec4 prev = smoothed[o];
+    vec4 prevB = smoothed[o + 1u];
+    if (a.x < 0.0) {
+        vec4 ba;
+        vec4 bb;
+        if (borrow(c, bd, ba, bb)) {
+            if (pc.a.x == 0 && prev.x >= 0.0 && abs(prev.x - ba.x) < 1.5) {
+                ba.x = mix(prev.x, ba.x, clamp(intBitsToFloat(pc.a.y), 0.05, 1.0));
+                ba.y = max(ba.x - bb.x, 0.0) * G.domainOrigin.w;
+            }
+            smoothed[o] = ba;
+            smoothed[o + 1u] = bb;
+            return;
+        }
+        smoothed[o] = a;
+        smoothed[o + 1u] = b;
+        return;
+    }
+    float res = G.camGrid.w;
+    int radius = clamp(int(res * 0.4 + 0.5), 1, 6);
+    float sigma = max(float(radius) * 0.55, 0.75);
+    float inv = 0.5 / (sigma * sigma);
+    float same = max(2.0, res * 0.2);
+    float sum = 0.0;
+    float wsum = 0.0;
+    vec2 vel = vec2(0.0);
+    float foam = 0.0;
+    for (int dz = -radius; dz <= radius; dz++) {
+        for (int dx = -radius; dx <= radius; dx++) {
+            ivec2 q = c + ivec2(dx, dz);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, bd.xz))) {
+                continue;
+            }
+            uint qi = uint(q.x + q.y * bd.x) * 2u;
+            vec4 n = raw[qi];
+            if (n.x < 0.0 || abs(n.x - a.x) > same) {
+                continue;
+            }
+            float w = exp(-float(dx * dx + dz * dz) * inv);
+            sum += w * n.x;
+            vel += w * n.zw;
+            foam += w * raw[qi + 1u].z;
+            wsum += w;
+        }
+    }
+    float height = sum / wsum;
+    vel /= wsum;
+    foam /= wsum;
+    bool history = pc.a.x == 0 && prev.x >= 0.0 && abs(prevB.x - b.x) < 0.5 && abs(prev.x - height) < max(1.5, res * 0.12);
+    if (history) {
+        float k = clamp(intBitsToFloat(pc.a.y), 0.05, 1.0);
+        height = mix(prev.x, height, k);
+        vel = mix(prev.zw, vel, k);
+        foam = mix(prevB.z, foam, k);
+    }
+    smoothed[o] = vec4(height, max(height - b.x, 0.0) * G.domainOrigin.w, vel);
+    smoothed[o + 1u] = vec4(b.x, b.y, foam, b.w);
+}

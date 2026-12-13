@@ -102,10 +102,15 @@ public abstract class CustomLiquidFluid extends FlowingFluid {
 		} else if (liquid.on(LiquidParam.EXTINGUISHES)) {
 			effectApplier.apply(InsideBlockEffectType.EXTINGUISH);
 		}
-		float damage = liquid.get(LiquidParam.DAMAGE);
-		if (damage > 0.0F && level instanceof ServerLevel server && entity.tickCount % DAMAGE_INTERVAL == 0) {
-			entity.hurtServer(server, liquid.on(LiquidParam.BURNS) ? level.damageSources().lava() : level.damageSources().magic(),
-				damage * DAMAGE_INTERVAL / 20.0F);
+		if (level instanceof ServerLevel server && entity.tickCount % DAMAGE_INTERVAL == 0) {
+			float damage = liquid.get(LiquidParam.DAMAGE);
+			if (damage > 0.0F) {
+				entity.hurtServer(server, liquid.on(LiquidParam.BURNS) ? level.damageSources().lava() : level.damageSources().magic(),
+					damage * DAMAGE_INTERVAL / 20.0F);
+			}
+			if (liquid.choice(LiquidParam.EFFECT) > 0) {
+				me.skaffy.liquid.CustomEffects.apply(server, entity, liquid.with(LiquidParam.DAMAGE, 0.0F).with(LiquidParam.BURNS, 0.0F));
+			}
 		}
 	}
 

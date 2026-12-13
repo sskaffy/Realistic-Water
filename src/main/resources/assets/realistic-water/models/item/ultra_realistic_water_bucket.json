@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "realistic-water:item/ultra_realistic_water_bucket"
+  }
+}

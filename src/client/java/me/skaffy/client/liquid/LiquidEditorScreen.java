@@ -10,6 +10,7 @@ import me.skaffy.liquid.CustomLiquid;
 import me.skaffy.liquid.CustomLiquids;
 import me.skaffy.liquid.LiquidParam;
 import me.skaffy.liquid.LiquidType;
+import me.skaffy.liquid.MaterialForm;
 import me.skaffy.net.LiquidEditPayload;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.ChatFormatting;
@@ -57,7 +58,7 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 	}
 
 	private LiquidEditorScreen(State state) {
-		super(null, Minecraft.getInstance().options, Component.literal("Custom Liquids"));
+		super(null, Minecraft.getInstance().options, Component.literal("Custom Materials"));
 		this.state = state;
 	}
 
@@ -159,41 +160,56 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 	@Override
 	protected void addOptions() {
 		State s = this.state;
-		this.list.addHeader(Component.literal("Your liquids").withStyle(ChatFormatting.YELLOW));
+		this.list.addHeader(Component.literal("Your liquids, powders, gases and blocks").withStyle(ChatFormatting.YELLOW));
 		List<AbstractWidget> saved = new ArrayList<>();
 		for (CustomLiquid liquid : CustomLiquids.clientList()) {
 			int slot = liquid.slot();
 			Button pick = Button.builder(this.pickerLabel(slot), button -> this.pick(slot)).width(150).build();
 			pick.setTooltip(Tooltip.create(Component.literal(liquid.name()).withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD)
-				.append(Component.literal("\n" + liquid.type().label).withStyle(ChatFormatting.GRAY))
+				.append(Component.literal("\n" + liquid.form().label + ": " + liquid.type().label).withStyle(ChatFormatting.GRAY))
 				.append(Component.literal(slot == s.editing ? "\nYou are editing this one." : "\nClick to edit it.").withStyle(ChatFormatting.DARK_GRAY))));
 			saved.add(pick);
 		}
 		Button fresh = Button.builder(this.pickerLabel(NEW), button -> this.pick(NEW)).width(150).build();
-		fresh.setTooltip(Tooltip.create(Component.literal(s.editing == NEW ? "You are making a new liquid now. Click Create to save it."
-			: "Start a new liquid from scratch.")));
+		fresh.setTooltip(Tooltip.create(Component.literal(s.editing == NEW ? "You are making a new one now. Click Create to save it."
+			: "Start a new liquid, powder, gas or block from scratch.")));
 		saved.add(fresh);
 		this.list.addSmall(saved);
-		this.list.addHeader(Component.literal(s.editing == NEW ? "New liquid" : "Edit \"" + s.draft.name() + "\"").withStyle(ChatFormatting.YELLOW));
+		this.list.addHeader(Component.literal(s.editing == NEW ? "New " + s.draft.form().label.toLowerCase(Locale.ROOT) : "Edit \"" + s.draft.name() + "\"")
+			.withStyle(ChatFormatting.YELLOW));
 
 		EditBox name = new EditBox(this.font, 310, 20, Component.literal("Name"));
 		name.setMaxLength(CustomLiquid.MAX_NAME);
 		name.setValue(s.draft.name());
 		name.setTextColor(0xFF000000 | brighten(s.draft.color()));
-		name.setHint(Component.literal("Name your liquid").withStyle(ChatFormatting.DARK_GRAY));
+		name.setHint(Component.literal("Give it a name").withStyle(ChatFormatting.DARK_GRAY));
 		name.setResponder(text -> {
 			if (!text.equals(s.draft.name())) {
 				s.draft = s.draft.withName(text);
 				s.dirty = true;
 			}
 		});
-		name.setTooltip(Tooltip.create(Component.literal("The liquid's name, shown on its bucket.")));
+		name.setTooltip(Tooltip.create(Component.literal("Its name, shown on its bucket or block.")));
 		this.list.addBig(name);
 
-		CycleButton<LiquidType> type = CycleButton.<LiquidType>builder(t -> Component.literal(t.label), s.draft.type())
-			.withValues(LiquidType.ALL)
+		CycleButton<MaterialForm> form = CycleButton.<MaterialForm>builder(f -> Component.literal(f.label).withStyle(ChatFormatting.AQUA), s.draft.form())
+			.withValues(MaterialForm.ALL)
+			.withTooltip(f -> Tooltip.create(Component.literal(f.blurb + "\n\n").append(Component.literal(
+				"Click to make a different kind of thing. The colour and name stay yours.").withStyle(ChatFormatting.GRAY))))
+			.create(Component.literal(LiquidParam.FORM.label), (button, picked) -> {
+				s.draft = s.draft.withForm(picked);
+				s.dirty = true;
+				s.scroll = 0.0;
+				this.reopen();
+			});
+		this.list.addBig(form);
+
+		List<LiquidType> presets = LiquidType.of(s.draft.form());
+		LiquidType current = presets.contains(s.draft.type()) ? s.draft.type() : presets.getFirst();
+		CycleButton<LiquidType> type = CycleButton.<LiquidType>builder(t -> Component.literal(t.label), current)
+			.withValues(presets)
 			.withTooltip(t -> Tooltip.create(Component.literal(t.blurb + "\n\n").append(Component.literal(
-				"Click to try another kind of liquid. This sets how it flows, looks and feels in one go; the colour and name stay yours.")
+				"Click to try another one. This sets how it behaves, looks and feels in one go; the colour and name stay yours.")
 				.withStyle(ChatFormatting.GRAY))))
 			.create(Component.literal(LiquidParam.TYPE.label), (button, picked) -> {
 				s.draft = s.draft.withType(picked);
@@ -201,6 +217,9 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 				this.reopen();
 			});
 		this.list.addBig(type);
+		if (s.draft.is(MaterialForm.GLASS)) {
+			this.list.addBig(this.copyBlockBox());
+		}
 
 		Button more = Button.builder(Component.literal(showAll ? "Show fewer settings" : "Show all settings..."), button -> {
 			showAll = !showAll;
@@ -215,26 +234,74 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 		if (!showAll) {
 			this.list.addSmall(this.colourWidgets());
 			List<AbstractWidget> simple = new ArrayList<>();
-			for (LiquidParam p : SIMPLE) {
+			for (LiquidParam p : simpleFor(s.draft.form())) {
 				simple.add(this.widget(p));
 			}
 			this.list.addSmall(simple);
 		} else {
 			for (LiquidParam.Group group : LiquidParam.Group.values()) {
-				this.list.addHeader(Component.literal(group.title).withStyle(ChatFormatting.YELLOW));
 				List<AbstractWidget> widgets = new ArrayList<>();
 				if (group == LiquidParam.Group.LOOK) {
 					widgets.addAll(this.colourWidgets());
 				}
 				for (LiquidParam p : LiquidParam.ALL) {
-					if (p.group == group && p != LiquidParam.TYPE && !COLOUR_CONTROLS.contains(p) && this.relevant(p)) {
+					if (p.group == group && p != LiquidParam.TYPE && p != LiquidParam.FORM && !COLOUR_CONTROLS.contains(p) && this.relevant(p)) {
 						widgets.add(this.widget(p));
 					}
 				}
-				this.list.addSmall(widgets);
+				if (!widgets.isEmpty()) {
+					this.list.addHeader(Component.literal(group.title).withStyle(ChatFormatting.YELLOW));
+					this.list.addSmall(widgets);
+				}
 			}
 		}
 		this.list.setScrollAmount(s.scroll);
+	}
+
+	private EditBox copyBlockBox() {
+		State s = this.state;
+		EditBox box = new EditBox(this.font, 310, 20, Component.literal("Copy a block"));
+		box.setMaxLength(CustomLiquid.MAX_BLOCK);
+		box.setValue(s.draft.block());
+		box.setHint(Component.literal("Copy a block: type its name, like oak_planks").withStyle(ChatFormatting.DARK_GRAY));
+		box.setTooltip(Tooltip.create(Component.literal("Type the name of any block (stone, oak_leaves, diamond_block, "
+			+ "minecraft:deepslate_bricks...) and this block looks, sounds and breaks into pieces exactly like it. It keeps the "
+			+ "block's own colours unless \"Tint with colour\" is on.\n\n")
+			.append(Component.literal("Green: found. Red: no block with that name. Grey hint: the first matching name; type more "
+				+ "to pick it. Leave empty to use \"Block look\" instead. Blocks already placed take a new copied block at once; "
+				+ "only whether they are see-through waits until they are placed again.").withStyle(ChatFormatting.GRAY))));
+		Runnable paint = () -> {
+			String text = box.getValue();
+			boolean found = CustomLiquid.findBlock(text) != null;
+			box.setTextColor(text.isBlank() ? 0xFFE0E0E0 : found ? 0xFF7CF27C : 0xFFFF6E6E);
+			box.setSuggestion(found || text.isBlank() ? null : blockSuggestion(text));
+		};
+		box.setResponder(text -> {
+			if (!CustomLiquid.cleanBlock(text).equals(s.draft.block())) {
+				s.draft = s.draft.withBlock(text);
+				s.dirty = true;
+			}
+			paint.run();
+		});
+		paint.run();
+		return box;
+	}
+
+	private static @org.jspecify.annotations.Nullable String blockSuggestion(String typed) {
+		String t = CustomLiquid.cleanBlock(typed);
+		if (t.isEmpty() || !t.equals(typed.toLowerCase(Locale.ROOT))) {
+			return null;
+		}
+		String best = null;
+		for (net.minecraft.resources.Identifier id : net.minecraft.core.registries.BuiltInRegistries.BLOCK.keySet()) {
+			String full = id.toString();
+			String candidate = t.contains(":") ? full : id.getNamespace().equals("minecraft") ? id.getPath() : full;
+			if (candidate.startsWith(t) && CustomLiquid.findBlock(candidate) != null && (best == null || candidate.length() < best.length()
+				|| candidate.length() == best.length() && candidate.compareTo(best) < 0)) {
+				best = candidate;
+			}
+		}
+		return best == null ? null : best.substring(t.length());
 	}
 
 	private void pick(int slot) {
@@ -243,7 +310,7 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 			this.reopen();
 			return;
 		}
-		this.unlessUnsaved(slot == NEW ? "Start a new liquid" : "Switch liquids", () -> {
+		this.unlessUnsaved(slot == NEW ? "Start a new one" : "Switch", () -> {
 			if (slot == NEW) {
 				startNew(s, s.draft.type());
 			} else {
@@ -262,7 +329,7 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 	private Component pickerLabel(int slot) {
 		boolean current = slot == this.state.editing;
 		if (slot == NEW) {
-			return Component.literal(current ? "> + New liquid <" : "+ New liquid").withStyle(ChatFormatting.GREEN);
+			return Component.literal(current ? "> + New <" : "+ New").withStyle(ChatFormatting.GREEN);
 		}
 		CustomLiquid liquid = CustomLiquids.client(slot);
 		String label = liquid != null ? liquid.name() : "?";
@@ -276,6 +343,26 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 	private static final LiquidParam[] SIMPLE = {
 		LiquidParam.OPACITY, LiquidParam.VISCOSITY, LiquidParam.LOOK, LiquidParam.GLOW, LiquidParam.DAMAGE, LiquidParam.BURNS, LiquidParam.DRAG
 	};
+	private static final LiquidParam[] SIMPLE_POWDER = {
+		LiquidParam.GRAIN_LOOK, LiquidParam.PILE_ANGLE, LiquidParam.CLUMPING, LiquidParam.GLOW, LiquidParam.DRAG, LiquidParam.EFFECT
+	};
+	private static final LiquidParam[] SIMPLE_GAS = {
+		LiquidParam.OPACITY, LiquidParam.RISE, LiquidParam.GAS_LIFE, LiquidParam.GAS_AMOUNT, LiquidParam.GLOW, LiquidParam.DAMAGE, LiquidParam.EFFECT
+	};
+	private static final LiquidParam[] SIMPLE_GLASS = {
+		LiquidParam.BLOCK_LOOK, LiquidParam.TINT, LiquidParam.PIECES_3D, LiquidParam.SHARDS, LiquidParam.SHARD_SIZE, LiquidParam.SHARD_FORCE,
+		LiquidParam.SHARD_LIFE, LiquidParam.SHARD_FOREVER, LiquidParam.SHARD_CLICK, LiquidParam.ARROW_SHATTER, LiquidParam.FALL_SHATTER,
+		LiquidParam.STEP_SHATTER
+	};
+
+	private static LiquidParam[] simpleFor(MaterialForm form) {
+		return switch (form) {
+			case POWDER -> SIMPLE_POWDER;
+			case GAS -> SIMPLE_GAS;
+			case GLASS -> SIMPLE_GLASS;
+			default -> SIMPLE;
+		};
+	}
 
 	private record Swatch(String name, int rgb) {
 	}
@@ -292,7 +379,10 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 		LiquidParam.COLOR_SPEED);
 
 	private boolean relevant(LiquidParam p) {
-		int style = this.state.draft.choice(LiquidParam.COLOR_MODE);
+		if (!p.appliesTo(this.state.draft.form())) {
+			return false;
+		}
+		int style = this.state.draft.is(MaterialForm.LIQUID) ? this.state.draft.choice(LiquidParam.COLOR_MODE) : CustomLiquid.COLOURS_ONE;
 		if (p == LiquidParam.RED2 || p == LiquidParam.GREEN2 || p == LiquidParam.BLUE2) {
 			return style == CustomLiquid.COLOURS_GRADIENT;
 		}
@@ -306,12 +396,16 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 	}
 
 	private List<AbstractWidget> colourWidgets() {
-		int style = this.state.draft.choice(LiquidParam.COLOR_MODE);
+		boolean liquid = this.state.draft.is(MaterialForm.LIQUID);
+		int style = liquid ? this.state.draft.choice(LiquidParam.COLOR_MODE) : CustomLiquid.COLOURS_ONE;
 		List<AbstractWidget> out = new ArrayList<>();
 		if (style != CustomLiquid.COLOURS_RAINBOW) {
 			String label = style == CustomLiquid.COLOURS_GRADIENT ? "1st colour" : "Colour";
 			out.add(this.colourPicker(LiquidParam.RED, LiquidParam.GREEN, LiquidParam.BLUE, label));
 			out.add(this.hexBox(LiquidParam.RED, LiquidParam.GREEN, LiquidParam.BLUE, label));
+		}
+		if (!liquid) {
+			return out;
 		}
 		out.add(this.widget(LiquidParam.COLOR_MODE));
 		if (style != CustomLiquid.COLOURS_ONE) {
@@ -461,34 +555,48 @@ public class LiquidEditorScreen extends OptionsSubScreen {
 		boolean allowed = canEdit();
 		boolean saved = s.editing != NEW;
 		LinearLayout buttons = this.layout.addToFooter(LinearLayout.horizontal().spacing(4));
+		MaterialForm form = s.draft.form();
+		boolean glass = form == MaterialForm.GLASS;
 		Button save = Button.builder(Component.literal(saved ? "Save" : "Create"), button -> this.save()).width(60).build();
-		Button bucket = Button.builder(Component.literal("Bucket"), button -> this.giveBucket(false)).width(60).build();
-		Button infinite = Button.builder(Component.literal("Infinite"), button -> this.giveBucket(true)).width(60).build();
+		Button bucket = Button.builder(Component.literal(glass ? "16 blocks" : "Bucket"), button -> this.giveBucket(false)).width(60).build();
+		Button infinite = Button.builder(Component.literal(glass ? "64 blocks" : form == MaterialForm.GAS ? "Vent" : "Infinite"),
+			button -> this.giveBucket(true)).width(60).build();
 		Button delete = Button.builder(Component.literal("Delete"), button -> this.confirmDelete()).width(60).build();
 		bucket.active = allowed && saved;
 		infinite.active = allowed && saved;
 		delete.active = allowed && saved;
 		save.active = allowed;
 		if (!allowed) {
-			Tooltip locked = Tooltip.create(Component.literal("Only the world's owner or an operator can change liquids.").withStyle(ChatFormatting.YELLOW));
+			Tooltip locked = Tooltip.create(Component.literal("Only the world's owner or an operator can change these.").withStyle(ChatFormatting.YELLOW));
 			save.setTooltip(locked);
 			bucket.setTooltip(locked);
 			infinite.setTooltip(locked);
 			delete.setTooltip(locked);
 		} else {
 			save.setTooltip(Tooltip.create(Component.literal(saved
-				? "Applies your changes for everyone. Liquid already poured changes too."
-				: "Adds this liquid to the world. Then click Bucket or Infinite to get some.")));
-			bucket.setTooltip(Tooltip.create(Component.literal(saved
-				? "Saves your changes and gives you a bucket of this liquid. It pours one block."
-				: "Click Create first.")));
-			infinite.setTooltip(Tooltip.create(Component.literal(saved
-				? "Saves your changes and gives you an infinite bucket. It places a spring that keeps pouring this liquid forever; "
-					+ "scoop the spring up with an empty bucket to get the infinite bucket back, or remove it with a Special Sponge."
-				: "Click Create first.")));
+				? "Applies your changes for everyone. What is already placed changes too."
+				: glass ? "Adds this block to the world. Then click 16 or 64 blocks to get some."
+				: "Adds it to the world. Then click Bucket or " + (form == MaterialForm.GAS ? "Vent" : "Infinite") + " to get some.")));
+			bucket.setTooltip(Tooltip.create(Component.literal(!saved ? "Click Create first."
+				: switch (form) {
+					case GLASS -> "Saves your changes and gives you 16 of this block.";
+					case GAS -> "Saves your changes and gives you a bucket of this gas. Empty it to let out one cloud.";
+					case POWDER -> "Saves your changes and gives you a bucket of this powder. It pours one block.";
+					default -> "Saves your changes and gives you a bucket of this liquid. It pours one block.";
+				})));
+			infinite.setTooltip(Tooltip.create(Component.literal(!saved ? "Click Create first."
+				: switch (form) {
+					case GLASS -> "Saves your changes and gives you 64 of this block.";
+					case GAS -> "Saves your changes and gives you a vent bucket. It places an invisible vent that keeps puffing out this gas; "
+						+ "scoop it up with an empty bucket to get it back, or remove it with a Special Sponge.";
+					case POWDER -> "Saves your changes and gives you an infinite bucket. It places a spring that keeps trickling out this powder; "
+						+ "scoop it up with an empty bucket to get it back, or remove it with a Special Sponge.";
+					default -> "Saves your changes and gives you an infinite bucket. It places a spring that keeps pouring this liquid forever; "
+						+ "scoop the spring up with an empty bucket to get the infinite bucket back, or remove it with a Special Sponge.";
+				})));
 			delete.setTooltip(Tooltip.create(Component.literal(saved
-				? "Removes this liquid from the world. Any already poured becomes a magenta \"Unknown liquid\" you can scoop up."
-				: "This liquid isn't created yet.")));
+				? "Removes it from the world. Anything already placed becomes a magenta \"Unknown liquid\" (or a magenta block)."
+				: "This isn't created yet.")));
 		}
 		buttons.addChild(save);
 		buttons.addChild(bucket);

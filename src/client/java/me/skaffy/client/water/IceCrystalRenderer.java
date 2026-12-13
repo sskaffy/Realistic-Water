@@ -46,7 +46,7 @@ final class IceCrystalRenderer implements AutoCloseable {
 			if (buf != null) {
 				Vk.destroyLater(buf);
 			}
-			buf = VkBuf.device(capacity * CRYSTAL_BYTES, 0);
+			buf = VkBuf.deviceCold(capacity * CRYSTAL_BYTES, 0);
 			this.buffers.put(r, buf);
 			this.capacities.put(r, capacity);
 		}

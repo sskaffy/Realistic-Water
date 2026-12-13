@@ -5,17 +5,14 @@ layout(std430, binding = 1) buffer Vel { float vel[]; };
 layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
 layout(std430, binding = 3) readonly buffer Pressure { float pressure[]; };
 layout(std430, binding = 4) writeonly buffer Valid { uint valid[]; };
+layout(std430, binding = 5) readonly buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
 
 uint typeAt(ivec3 c) {
     return inBox(c) ? (cellFlags[cellIndex(c)] & 0xFFu) : CELL_AIR;
 }
 
-void main() {
-    int comp;
-    ivec3 f;
-    if (!boxFace(int(GID_U), comp, f)) {
-        return;
-    }
+void doFace(int comp, ivec3 f) {
     int i = faceIndex(comp, f);
     ivec3 ca = f - axisVec(comp);
     uint ta = typeAt(ca);
@@ -31,5 +28,18 @@ void main() {
         valid[i] = 1u;
     } else {
         valid[i] = 0u;
+    }
+}
+
+void main() {
+    ivec3 c;
+    if (!simTileCell(int(GID_U), c)) {
+        return;
+    }
+    for (int comp = 0; comp < 3; comp++) {
+        doFace(comp, c);
+        if (c[comp] == G.boxMax[comp] - 1) {
+            doFace(comp, c + axisVec(comp));
+        }
     }
 }

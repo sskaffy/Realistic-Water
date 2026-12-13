@@ -75,6 +75,8 @@ public class RealisticWater implements ModInitializer {
 		PayloadTypeRegistry.serverboundPlay().register(VanillaFeedPayload.TYPE, VanillaFeedPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(BoilingWaterPayload.TYPE, BoilingWaterPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(me.skaffy.net.FlameTouchPayload.TYPE, me.skaffy.net.FlameTouchPayload.CODEC);
+		PayloadTypeRegistry.serverboundPlay().register(me.skaffy.net.GasTouchPayload.TYPE, me.skaffy.net.GasTouchPayload.CODEC);
+		PayloadTypeRegistry.clientboundPlay().register(me.skaffy.net.CustomGasPayload.TYPE, me.skaffy.net.CustomGasPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(me.skaffy.net.HotTouchPayload.TYPE, me.skaffy.net.HotTouchPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(PortalTransitPayload.TYPE, PortalTransitPayload.CODEC);
 		PayloadTypeRegistry.serverboundPlay().register(BackgroundSyncPayload.TYPE, BackgroundSyncPayload.CODEC);
@@ -102,6 +104,7 @@ public class RealisticWater implements ModInitializer {
 			}
 		});
 		ServerLifecycleEvents.SERVER_STOPPED.register(server -> me.skaffy.block.FireHeat.forgetAll());
+		ServerLifecycleEvents.SERVER_STOPPED.register(server -> me.skaffy.liquid.CustomLiquids.forgetServer());
 		ServerPlayNetworking.registerGlobalReceiver(BodyStatePayload.TYPE, (payload, context) -> context.server().execute(() -> payload.apply(context.player())));
 		ServerPlayNetworking.registerGlobalReceiver(BodyPushPayload.TYPE, (payload, context) -> context.server().execute(() -> payload.apply(context.player())));
 		ServerPlayNetworking.registerGlobalReceiver(FlowPayload.TYPE, (payload, context) -> {
@@ -217,6 +220,10 @@ public class RealisticWater implements ModInitializer {
 			}
 		});
 		ServerPlayNetworking.registerGlobalReceiver(me.skaffy.net.FlameTouchPayload.TYPE, (payload, context) -> {
+			boolean authority = isAuthority(context.server(), context.player());
+			context.server().execute(() -> payload.apply(context.player(), authority));
+		});
+		ServerPlayNetworking.registerGlobalReceiver(me.skaffy.net.GasTouchPayload.TYPE, (payload, context) -> {
 			boolean authority = isAuthority(context.server(), context.player());
 			context.server().execute(() -> payload.apply(context.player(), authority));
 		});

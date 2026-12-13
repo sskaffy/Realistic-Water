@@ -40,6 +40,8 @@ void addFace(int comp, int idx, ivec3 c, int m, int w) {
     }
 }
 
+float mass = 1.0;
+
 void splat(int comp, vec3 x, float value) {
     ivec3 d = faceDims(comp);
     vec3 g = x - faceOffset(comp);
@@ -53,7 +55,7 @@ void splat(int comp, vec3 x, float value) {
                 if (!faceInBox(comp, c)) {
                     continue;
                 }
-                float w = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y) * (k == 1 ? f.z : 1.0 - f.z);
+                float w = (i == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y) * (k == 1 ? f.z : 1.0 - f.z) * mass;
                 int idx = base + c.x + d.x * (c.y + d.y * c.z);
                 addFace(comp, idx, c, int(round(w * value * FP_SCALE)), int(round(w * FP_SCALE)));
             }
@@ -72,7 +74,9 @@ void main() {
     }
     vec3 x = live ? p.pos.xyz : vec3(0.0);
     vec3 v = live ? p.vel.xyz : vec3(0.0);
-    int heat = live && heatOn() ? int(round(p.vel.w * HEAT_FP)) : 0;
+    mass = live ? particleMass(p.pos.w) : 1.0;
+    int count = int(mass);
+    int heat = live && heatOn() ? int(round(p.vel.w * HEAT_FP * mass)) : 0;
     ivec3 cell = ivec3(floor(x));
 
     if (lid < 3) {
@@ -111,12 +115,12 @@ void main() {
             if (tiled) {
                 ivec3 l = cell - tileLo;
                 int t = (l.x + tileDim.x * (l.y + tileDim.y * l.z)) * SLOTS;
-                atomicAdd(tile[t + 7], 1);
+                atomicAdd(tile[t + 7], count);
                 if (heat != 0) {
                     atomicAdd(tile[t + 8], heat);
                 }
             } else {
-                atomicAdd(cellCount[cellIndex(cell)], 1);
+                atomicAdd(cellCount[cellIndex(cell)], count);
                 if (heat != 0) {
                     atomicAdd(cellHeat[cellIndex(cell)], heat);
                 }
@@ -133,7 +137,7 @@ void main() {
                         continue;
                     }
                     float w = (ii == 1 ? f.x : 1.0 - f.x) * (j == 1 ? f.y : 1.0 - f.y) * (k == 1 ? f.z : 1.0 - f.z);
-                    int add = int(round(w * FP_SCALE));
+                    int add = int(round(w * mass * FP_SCALE));
                     if (tiled) {
                         ivec3 l = c - tileLo;
                         atomicAdd(tile[(l.x + tileDim.x * (l.y + tileDim.y * l.z)) * SLOTS + 6], add);

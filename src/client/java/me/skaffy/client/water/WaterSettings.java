@@ -22,6 +22,39 @@ public final class WaterSettings {
 
 	public static int simulationStyle = 2;
 	public static int resolution = 6;
+	public static int ultraResolution = 10;
+	public static float ultraSwirl = 0.3F;
+	public static int ultraSolverIterations = 10;
+	public static boolean ultraOctree = false;
+	public static int ultraOctreeIterations = 12;
+	public static int ultraOctreeBand = 1;
+	public static boolean ultraOctreeParticles = true;
+	public static boolean ultraCaustics = true;
+	public static float ultraCausticStrength = 0.45F;
+	public static int ultraCausticPhotons = 24;
+	public static float ultraRipples = 1.0F;
+	public static float ultraDispersion = 1.5F;
+	public static float ultraTurbidity = 1.0F;
+	public static boolean ultraRayTrace = false;
+	public static int ultraTraceSteps = 160;
+	public static float ultraTint = 1.0F;
+	public static float ultraAeration = 1.0F;
+	public static float ultraDetail = 1.0F;
+	public static float ultraFoam = 4.0F;
+	public static float ultraFoamBrightness = 0.75F;
+	public static float ultraFallSmoothing = 0.15F;
+	public static boolean ultraSmoothWater = false;
+	public static float ultraSmoothAmount = 0.12F;
+	public static float ultraFilmDepth = 0.03F;
+	public static boolean ultraSheets = false;
+	public static boolean ultraFlowLook = false;
+	public static int ultraParticlesPerSide = 3;
+	public static float ultraFlowFoam = 1.0F;
+	public static float ultraFlowRipples = 1.0F;
+	public static float ultraFlowSwell = 1.0F;
+	public static float ultraFlowClarity = 1.0F;
+	public static boolean modelCollision = true;
+	public static float vramLimitGb = 0.0F;
 	public static int boxMargin = 6;
 	public static float windowLookahead = 0.6F;
 
@@ -35,6 +68,8 @@ public final class WaterSettings {
 	public static int solverSmallCells = 24000;
 	public static int extrapolationLayers = 4;
 	public static float flipRatio = 0.99F;
+	public static float calmDamping = 0.4F;
+	public static float surfaceFlatten = 0.25F;
 	public static float volumeCorrection = 2.0F;
 	public static float maxSpeed = 40.0F;
 	public static float gravity = 9.81F;
@@ -64,7 +99,7 @@ public final class WaterSettings {
 	public static float filmDepth = 0.08F;
 	public static boolean sheetFill = false;
 	public static boolean wallFill = true;
-	public static float wallFillReach = 1.0F;
+	public static float wallFillReach = 2.0F;
 	public static float sheetSmoothing = 2.0F;
 	public static float strandedTime = 1.5F;
 	public static int strandedNeighbors = 12;
@@ -465,6 +500,14 @@ public final class WaterSettings {
 	public static boolean fireParticles = true;
 	public static boolean fireCoverEntities = true;
 	public static float fireCoverAmount = 1.0F;
+	public static boolean glassShatter = true;
+	public static int glassShards = 40;
+	public static float glassShardSize = 1.0F;
+	public static float glassShardLife = 6.0F;
+	public static float glassShardForce = 1.0F;
+	public static boolean glassShards3d = true;
+	public static boolean glassShardsForever = false;
+	public static boolean glassShardsClick = false;
 	public static boolean fireFlameHitbox = true;
 	public static boolean fireFlameIgnites = true;
 	public static float fireParticleDensity = 1.0F;
@@ -494,9 +537,35 @@ public final class WaterSettings {
 	public static float fireSparkBrightness = 2.2F;
 
 	public static String ffmpeg = "";
+	public static String renderKeyStartFinish = "";
+	public static String renderKeyStop = "";
 	public static boolean renderFreezeWorld = true;
 	public static boolean renderSteadyPreview = true;
 	public static float renderCameraSmoothing = 0.12F;
+	public static int replayFps = 60;
+	public static boolean replay30Fps = false;
+	public static boolean replayFastMemory = false;
+
+	public static int videoFps() {
+		return replay30Fps ? 30 : Math.max(1, replayFps);
+	}
+	public static int replaySamples = 4;
+	public static float replayResolutionScale = 2.0F;
+	public static int replayParticlesPerSide = 4;
+	public static int replaySolverIterations = 40;
+	public static boolean replayRayTrace = true;
+	public static int replayTraceSteps = 400;
+	public static float replayPreroll = 0.0F;
+	public static boolean replaySparseGrid = false;
+	public static boolean renderProgressOnScreen = true;
+	public static boolean renderShowChat = false;
+	public static boolean renderShowHand = true;
+	public static boolean renderShowHotbar = true;
+	public static boolean renderShowCrosshair = true;
+	public static boolean renderShowEffects = true;
+	public static boolean renderShowBossBars = true;
+	public static boolean renderShowScoreboard = true;
+	public static boolean renderShowMessages = true;
 
 	private static final Map<String, String> DEFAULTS = snapshot();
 

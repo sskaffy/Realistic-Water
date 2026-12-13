@@ -5,6 +5,8 @@ layout(std430, binding = 1) buffer Scalars { float scalars[]; };
 layout(std430, binding = 2) readonly buffer Z { float z[]; };
 layout(std430, binding = 3) buffer P { float p[]; };
 layout(std430, binding = 4) readonly buffer Partials { float partials[]; };
+layout(std430, binding = 5) readonly buffer TileList { uint tiles[]; };
+#include "mg_tiles.glsl"
 layout(push_constant) uniform PC { ivec4 a; ivec4 b; } pc;
 
 shared float sdata[256];
@@ -30,11 +32,11 @@ void main() {
             scalars[pc.a.y] = rz;
         }
     }
-    int t = int(GID_U);
-    if (t >= G.boxMin.w) {
+    ivec3 c;
+    if (!tileCell(int(GID_U), c)) {
         return;
     }
-    int i = cellIndex(boxCell(t));
+    int i = cellIndex(c);
     if (pc.a.x != 0) {
         p[i] = z[i];
         return;

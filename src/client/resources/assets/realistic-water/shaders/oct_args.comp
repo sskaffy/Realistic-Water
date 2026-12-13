@@ -1,0 +1,22 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 1) buffer List { uint list[]; };
+
+void main() {
+    uint groups = max((list[0] + 255u) / 256u, 1u);
+    uint x = min(groups, 65535u);
+    uint y = (groups + x - 1u) / x;
+    list[4] = x;
+    list[5] = y;
+    list[6] = 1u;
+    list[1] = x * y;
+
+    uint leaves = max(list[0], 1u);
+    uint lx = min(leaves, 65535u);
+    list[8] = lx;
+    list[9] = (leaves + lx - 1u) / lx;
+    list[10] = 1u;
+}

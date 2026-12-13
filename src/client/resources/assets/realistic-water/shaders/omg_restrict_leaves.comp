@@ -1,0 +1,41 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+#include "omg.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer R { float r[]; };
+layout(std430, binding = 4) readonly buffer Q { float q[]; };
+layout(std430, binding = 5) writeonly buffer MgB { float mgB[]; };
+layout(std430, binding = 6) readonly buffer MgType { uint mgType[]; };
+#include "octree_ops.glsl"
+
+void main() {
+    int t = int(GID_U);
+    if (t >= omgCells(1)) {
+        return;
+    }
+    ivec3 C = omgCoord(1, t);
+    float b = 0.0;
+    if (mgType[omgIndex(1, C)] == OMG_WATER) {
+        if (octOkAt(1, C)) {
+            int l = 1;
+            while (l + 1 < OCT_LEVELS && octOkAt(l + 1, C >> l)) {
+                l++;
+            }
+            int i = octIndex(l, C >> (l - 1));
+            b = (r[i] - q[i]) / float(1 << (3 * (l - 1)));
+        } else {
+            for (int j = 0; j < 8; j++) {
+                ivec3 D = C * 2 + ivec3(j & 1, (j >> 1) & 1, j >> 2);
+                if (octIn(0, D) && octFineType(octFine(0, D)) == CELL_FLUID) {
+                    int i = octIndex(0, D);
+                    b += r[i] - q[i];
+                }
+            }
+        }
+    }
+    mgB[omgIndex(1, C)] = b;
+}

@@ -20,12 +20,24 @@ public final class SplitBuf implements AutoCloseable {
 	}
 
 	public static SplitBuf device(long count, int elementBytes) {
+		return make(count, elementBytes, VkBuf::device);
+	}
+
+	public static SplitBuf deviceCold(long count, int elementBytes) {
+		return make(count, elementBytes, VkBuf::deviceCold);
+	}
+
+	private interface Alloc {
+		VkBuf make(long size, int usage);
+	}
+
+	private static SplitBuf make(long count, int elementBytes, Alloc alloc) {
 		long perPart = perPart(elementBytes);
 		if (count > Integer.MAX_VALUE) {
 			throw new VkOutOfMemory("an array of " + count + " elements is more than a shader can index", true);
 		}
 		if (count <= perPart) {
-			VkBuf lo = VkBuf.device(Math.max(count, 1L) * elementBytes, 0);
+			VkBuf lo = alloc.make(Math.max(count, 1L) * elementBytes, 0);
 			try {
 				return new SplitBuf(lo, VkBuf.device(16L, 0), WHOLE, count, elementBytes);
 			} catch (RuntimeException e) {
@@ -37,9 +49,32 @@ public final class SplitBuf implements AutoCloseable {
 			throw new VkOutOfMemory("an array of " + count * elementBytes / (1024L * 1024L) + " MiB is more than twice what this graphics driver allows in one"
 				+ " buffer (" + Vk.maxBufferBytes() / (1024L * 1024L) + " MiB)", true);
 		}
-		VkBuf lo = VkBuf.device(perPart * elementBytes, 0);
+		VkBuf lo = alloc.make(perPart * elementBytes, 0);
 		try {
-			return new SplitBuf(lo, VkBuf.device((count - perPart) * elementBytes, 0), (int) perPart, count, elementBytes);
+			return new SplitBuf(lo, alloc.make((count - perPart) * elementBytes, 0), (int) perPart, count, elementBytes);
+		} catch (RuntimeException e) {
+			lo.close();
+			throw e;
+		}
+	}
+
+	public static SplitBuf sparse(long count, int elementBytes) {
+		long perPart = perPart(elementBytes);
+		if (count > Integer.MAX_VALUE || count - perPart > perPart) {
+			return device(count, elementBytes);
+		}
+		if (count <= perPart) {
+			VkBuf lo = SparseBuf.create(Math.max(count, 1L) * elementBytes, 0);
+			try {
+				return new SplitBuf(lo, VkBuf.device(16L, 0), WHOLE, count, elementBytes);
+			} catch (RuntimeException e) {
+				lo.close();
+				throw e;
+			}
+		}
+		VkBuf lo = SparseBuf.create(perPart * elementBytes, 0);
+		try {
+			return new SplitBuf(lo, SparseBuf.create((count - perPart) * elementBytes, 0), (int) perPart, count, elementBytes);
 		} catch (RuntimeException e) {
 			lo.close();
 			throw e;

@@ -30,4 +30,7 @@ void main() {
     vec3 albedo = sandAlbedo(vWorld, nWorld, 0.0) * (0.92 + 0.2 * rand(s));
     vec2 bs = regionLightAt(relToSim((G.invView * vec4(pos, 1.0)).xyz + vec3(0.0, 0.5, 0.0)));
     outColor = vec4(sandLight(nWorld, albedo, vShade, bs) * vSun, 1.0);
+    if (G.liquidA.z > 0.5 && G.liquidA.z < 1.5) {
+        outColor.rgb += albedo * G.liquidA.y;
+    }
 }

@@ -18,7 +18,9 @@ const vec2 CORNERS[6] = vec2[](vec2(-1, -1), vec2(1, -1), vec2(1, 1), vec2(-1, -
 
 void main() {
 #ifdef DROPLETS
-    Particle p = PARTS_AT(ids[gl_InstanceIndex]);
+    uint packedId = ids[gl_InstanceIndex];
+    Particle p = PARTS_AT(packedId & 0x1FFFFFFFu);
+    float dropScale = 1.0 - 0.7 * float(packedId >> 29) / 7.0;
 #else
     Particle p = PARTS_AT(uint(gl_InstanceIndex));
 #endif
@@ -27,15 +29,17 @@ void main() {
     float r = pc.a.x;
 #ifndef DROPLETS
     bool foam = p.vel.w > 0.5 && p.vel.w < 1.5;
-    if (foam) {
+    if (foam && !ultraRegion()) {
         r *= pc.b.x;
     }
+    bool ultraWhite = ultraRegion() && p.vel.w < 2.5;
     if (p.vel.w > 2.5) {
         r = fract(p.vel.w) * G.heatD.x * 0.5;
         foam = true;
     }
 #else
     bool foam = false;
+    r *= dropScale;
 #endif
     float alpha = 1.0;
     float dist = -center.z;
@@ -55,9 +59,38 @@ void main() {
         alpha *= smoothstep(pc.a.z, pc.a.z + 1.2, dist);
     }
     vec2 c = CORNERS[gl_VertexIndex];
-    gl_Position = G.proj * vec4(center + vec3(c * r, 0.0), 1.0);
+    vec3 offset = vec3(c * r, 0.0);
+    float streakAngle = 0.0;
+#ifdef DROPLETS
+
+    if (ultraRegion()) {
+        vec3 vv = mat3(G.view) * (p.vel.xyz * G.domainOrigin.w);
+        float sp = length(vv.xy);
+        if (sp > 0.5) {
+            float stretch = min(sp * 0.035, 0.45);
+            vec2 along = vv.xy / sp;
+            vec2 across = vec2(along.y, -along.x);
+            offset = vec3(across * (c.x * r) + along * (c.y * (r + 0.5 * stretch)), 0.0);
+            streakAngle = atan(along.x, along.y);
+        }
+    }
+#else
+
+    if (ultraWhite && p.vel.w < 0.5) {
+        vec3 vv = mat3(G.view) * (p.vel.xyz * G.domainOrigin.w);
+        float sp = length(vv.xy);
+        float smear = sp / 240.0;
+        if (smear > 0.2 * r) {
+            vec2 along = vv.xy / sp;
+            vec2 across = vec2(along.y, -along.x);
+            offset = vec3(across * (c.x * r) + along * (c.y * (r + 0.5 * smear)), 0.0);
+            alpha *= r / (r + 0.5 * smear);
+        }
+    }
+#endif
+    gl_Position = G.proj * vec4(center + offset, 1.0);
     vUV = c;
     vCenter = center;
     vRadius = r;
-    vData = vec4(p.pos.w, p.vel.w, alpha, 0.0);
+    vData = vec4(p.pos.w, p.vel.w, alpha, streakAngle);
 }

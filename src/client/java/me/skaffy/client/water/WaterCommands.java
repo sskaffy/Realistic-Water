@@ -139,13 +139,44 @@ public final class WaterCommands {
 					.suggests((c, b) -> SharedSuggestionProvider.suggest(WaterSettings.fields().keySet(), b))
 					.then(argument("value", StringArgumentType.greedyString()).executes(WaterCommands::set))))
 			.then(op("settings").executes(WaterCommands::listSettings))
+			.then(op("profile").executes(c -> {
+				LiveProfile.start();
+				c.getSource().sendFeedback(Component.literal("Measuring for 10 seconds: play normally near the water. The second half runs slower on"
+					+ " purpose (it times every shader). Results go to chat and the log."));
+				return 1;
+			}))
+			.then(op("memory").executes(c -> {
+				for (String line : WaterWorld.get().memoryReport()) {
+					c.getSource().sendFeedback(Component.literal(line));
+					me.skaffy.RealisticWater.LOGGER.info("Memory: {}", line);
+				}
+				return 1;
+			}))
 			.then(op("render")
 				.executes(c -> {
-					c.getSource().sendFeedback(Component.literal(ClipRecorder.get().statusLine()));
+					RenderScreen.openNextTick();
 					return 1;
 				})
+				.then(op("status").executes(c -> {
+					String replay = WaterReplay.get().statusLine();
+					c.getSource().sendFeedback(Component.literal(replay != null ? replay : ClipRecorder.get().statusLine()));
+					return 1;
+				}))
+				.then(op("start").executes(c -> {
+					c.getSource().sendFeedback(Component.literal(WaterReplay.get().startRecording()));
+					return 1;
+				}))
 				.then(op("stop").executes(c -> {
-					c.getSource().sendFeedback(Component.literal(ClipRecorder.get().stop("stopped")));
+					c.getSource().sendFeedback(Component.literal(RenderScreen.stopOrClear()));
+					return 1;
+				}))
+				.then(op("record").executes(c -> {
+					WaterReplay r = WaterReplay.get();
+					c.getSource().sendFeedback(Component.literal(r.isRecording() ? r.finish() : r.startRecording()));
+					return 1;
+				}))
+				.then(op("finish").executes(c -> {
+					c.getSource().sendFeedback(Component.literal(WaterReplay.get().finish()));
 					return 1;
 				}))
 				.then(argument("seconds", DoubleArgumentType.doubleArg(0.05))

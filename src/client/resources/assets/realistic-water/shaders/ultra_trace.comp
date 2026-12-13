@@ -1,0 +1,665 @@
+#version 450
+
+#include "common.glsl"
+#include "ultra_water.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 1) readonly buffer Dens { float dens[]; };
+layout(std430, binding = 2) readonly buffer DensHi { float densHi[]; };
+#define DENS_AT(i) (uint(i) < SPLIT_FINE ? dens[uint(i)] : densHi[uint(i) - SPLIT_FINE])
+layout(std430, binding = 3) readonly buffer Static { uint staticSolid[]; };
+layout(std430, binding = 4) readonly buffer WwCount { int wwCount[]; };
+layout(std430, binding = 5) readonly buffer Caustics { uint causticMap[]; };
+layout(std430, binding = 6) buffer Out { uvec2 traced[]; };
+layout(binding = 7) uniform sampler2D gbuffer;
+layout(binding = 8) uniform sampler2D materialTex;
+layout(binding = 9) uniform sampler2D sceneDepth;
+layout(binding = 10) uniform sampler2D sceneColor;
+#define LIGHTMAP_BINDING 11
+#include "fluid_light.glsl"
+layout(std430, binding = 12) readonly buffer Vel { float vel[]; };
+layout(push_constant) uniform PC { ivec4 a; ivec4 b; } pc;
+#include "gridsample.glsl"
+
+vec3 flowAt(vec3 f) {
+    return sampleVel(f / float(G.fine.w)) * G.domainOrigin.w;
+}
+
+const float PI = 3.14159265;
+
+float linearDepth(float device) {
+    vec4 v = G.invProj * vec4(0.0, 0.0, device, 1.0);
+    return -v.z / v.w;
+}
+
+vec3 viewPosAt(vec2 uv, float dist) {
+    vec4 v = G.invProj * vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+    vec3 dir = v.xyz / v.w;
+    return dir * (dist / -dir.z);
+}
+
+vec2 uvOf(vec3 viewPos) {
+    vec4 c = G.proj * vec4(viewPos, 1.0);
+    return c.xy / c.w * 0.5 + 0.5;
+}
+
+bool onScreen(vec2 uv) {
+    return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
+}
+
+float fineS() {
+    return float(G.fine.w);
+}
+
+vec3 viewToFine(vec3 viewPos) {
+    vec3 rel = (G.invView * vec4(viewPos, 1.0)).xyz;
+    return (rel - G.domainOrigin.xyz) / G.domainOrigin.w * fineS();
+}
+
+vec3 fineToRel(vec3 f) {
+    return f / fineS() * G.domainOrigin.w + G.domainOrigin.xyz;
+}
+
+vec3 fineToView(vec3 f) {
+    return (G.view * vec4(fineToRel(f), 1.0)).xyz;
+}
+
+float densVoxel(ivec3 p) {
+    return inFine(p) ? DENS_AT(fineIndex(p)) : 0.0;
+}
+
+float densAt(vec3 f) {
+    vec3 q = f - 0.5;
+    ivec3 b = ivec3(floor(q));
+    vec3 t = q - vec3(b);
+    float r = 0.0;
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        vec3 w = mix(1.0 - t, t, vec3(o));
+        r += w.x * w.y * w.z * densVoxel(b + o);
+    }
+    return r;
+}
+
+vec3 densGrad(vec3 f) {
+    const float E = 0.8;
+    return vec3(densAt(f + vec3(E, 0, 0)) - densAt(f - vec3(E, 0, 0)), densAt(f + vec3(0, E, 0)) - densAt(f - vec3(0, E, 0)),
+        densAt(f + vec3(0, 0, E)) - densAt(f - vec3(0, 0, E)));
+}
+
+vec3 densGradWide(vec3 f) {
+    const float E = 2.4;
+    return vec3(densAt(f + vec3(E, 0, 0)) - densAt(f - vec3(E, 0, 0)), densAt(f + vec3(0, E, 0)) - densAt(f - vec3(0, E, 0)),
+        densAt(f + vec3(0, 0, E)) - densAt(f - vec3(0, 0, E)));
+}
+
+vec3 outwardNormal(vec3 f, vec3 fallback) {
+    vec3 g = densGrad(f);
+    return dot(g, g) > 1e-10 ? -normalize(g) : fallback;
+}
+
+vec3 smoothNormal(vec3 f, vec3 fallback, float motion) {
+    vec3 g = densGrad(f);
+    vec3 w = densGradWide(f);
+    float fineW = mix(0.4, 0.6, motion);
+    vec3 m = (dot(g, g) > 1e-10 ? normalize(g) : vec3(0.0)) * fineW + (dot(w, w) > 1e-10 ? normalize(w) : vec3(0.0)) * (1.0 - fineW);
+    return dot(m, m) > 1e-8 ? -normalize(m) : fallback;
+}
+
+bool solidAt(vec3 f);
+
+float voxelsPerBlock() {
+    return fineS() / G.domainOrigin.w;
+}
+
+float fallHeight(vec3 f, vec3 sheetN) {
+    float vpb = voxelsPerBlock();
+    float stepV = max(1.0, vpb / 12.0);
+    vec3 p = f - sheetN * 0.75;
+    float iso = G.surf.x;
+    int maxSteps = int(min(4.0 * vpb / stepV, 64.0));
+    int k = 0;
+    for (; k < maxSteps; k++) {
+        if (densAt(p + vec3(0.0, stepV * float(k + 1), 0.0)) <= iso) {
+            break;
+        }
+    }
+    return float(k + 1) * stepV / vpb;
+}
+
+float sheetThickness(vec3 f, vec3 sheetN) {
+    float vpb = voxelsPerBlock();
+    float stepV = max(1.0, vpb / 16.0);
+    vec3 p = f - sheetN * 0.75;
+    float iso = G.surf.x;
+    int maxSteps = int(min(vpb / stepV, 32.0));
+    int k = 0;
+    for (; k < maxSteps; k++) {
+        vec3 q = p - sheetN * stepV * float(k + 1);
+        if (densAt(q) <= iso || solidAt(q)) {
+            break;
+        }
+    }
+    return float(k + 1) * stepV / vpb;
+}
+
+bool solidAt(vec3 f) {
+    ivec3 c = ivec3(floor(f / fineS()));
+    return inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
+
+float filmDepthBelow(vec3 f) {
+    float vpb = voxelsPerBlock();
+    int steps = int(ceil(0.35 * vpb * 2.0));
+    float iso = G.surf.x;
+    int wet = 0;
+    for (int k = 1; k <= steps; k++) {
+        vec3 q = f - vec3(0.0, 0.5 * float(k), 0.0);
+        if (solidAt(q)) {
+            return 2 * wet >= k - 1 ? 0.5 * float(k) / vpb : -1.0;
+        }
+        if (densAt(q) > iso) {
+            wet++;
+        }
+    }
+    return -1.0;
+}
+
+bool outsideGrid(vec3 f) {
+    vec3 hi = vec3(G.fine.xyz);
+    return any(lessThan(f, vec3(-1.0))) || any(greaterThan(f, hi + 1.0));
+}
+
+float airAt(vec3 f) {
+    vec3 q = f / fineS() - 0.5;
+    ivec3 b = ivec3(floor(q));
+    vec3 t = q - vec3(b);
+    float r = 0.0;
+    for (int k = 0; k < 8; k++) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        ivec3 c = b + o;
+        if (inBox(c)) {
+            vec3 w = mix(1.0 - t, t, vec3(o));
+            r += w.x * w.y * w.z * float(wwCount[cellIndex(c)]);
+        }
+    }
+    return r;
+}
+
+float dayFactor() {
+    return clamp((G.skyColor.w - 0.15) / 0.75, 0.0, 1.0);
+}
+
+vec3 sunWorld() {
+    return normalize(mat3(G.invView) * G.sunDir.xyz);
+}
+
+vec3 skyDome(vec3 d) {
+    float day = dayFactor();
+    vec3 zenith = G.skyColor.rgb * 1.05;
+    vec3 horizon = mix(G.fogColor.rgb, vec3(0.86, 0.93, 1.0), 0.65) * (0.08 + 0.92 * day);
+    vec3 c = mix(horizon, zenith, smoothstep(-0.02, 0.65, d.y));
+    float t = max(dot(normalize(d), sunWorld()), 0.0);
+    c += vec3(1.0, 0.94, 0.82) * (0.22 * pow(t, 10.0) + 0.9 * pow(t, 120.0) + 6.0 * pow(t, 2000.0)) * G.sunDir.w;
+    return mix(horizon * vec3(0.45, 0.5, 0.45), c, smoothstep(-0.25, 0.0, d.y));
+}
+
+float causticRaw(vec3 world);
+
+float causticAt(vec3 world) {
+    if (G.ultraC.w < 0.5 || G.ultraA.z <= 0.0) {
+        return 1.0;
+    }
+    float o = 0.7 / G.ultraB.w;
+    float c = 0.25 * (causticRaw(world + vec3(o, 0.0, o)) + causticRaw(world + vec3(-o, 0.0, o)) + causticRaw(world + vec3(o, 0.0, -o))
+        + causticRaw(world + vec3(-o, 0.0, -o)));
+    return mix(1.0, clamp(c, 0.35, 2.5), clamp(G.ultraA.z, 0.0, 2.0) * G.sunDir.w);
+}
+
+float causticRaw(vec3 world) {
+    float tpb = G.ultraB.w;
+    int size = int(G.ultraC.y + 0.5);
+    float expected = max(G.ultraC.x, 1e-3);
+    vec2 t = world.xz * tpb - 0.5;
+    ivec2 b = ivec2(floor(t));
+    vec2 fr = t - vec2(b);
+    float sum = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        ivec2 c = ((b + o) % size + size) % size;
+        int i = (c.x + c.y * size) * 2;
+        uint v = causticMap[i];
+        uint hb = causticMap[i + 1];
+        float factor = 1.0;
+        if (hb != 0u && abs(uintBitsToFloat(hb) - 1024.0 - world.y) < 0.6) {
+            float dry = float(v >> 22) * 32.0;
+            if (dry < 0.5 * expected) {
+                factor = float(v & 0x3FFFFFu) / expected;
+            }
+        }
+        sum += ((o.x == 1) ? fr.x : 1.0 - fr.x) * ((o.y == 1) ? fr.y : 1.0 - fr.y) * factor;
+    }
+    return sum;
+}
+
+vec3 traceSSR(vec3 origin, vec3 R, out float hit) {
+    hit = 0.0;
+    vec3 pos = origin;
+    float stepLen = 0.12;
+    int steps = int(G.perfA.x + 0.5);
+    float growth = G.perfA.y > 1.0 ? G.perfA.y : 1.1;
+    for (int i = 0; i < steps; i++) {
+        pos += R * stepLen;
+        stepLen *= growth;
+        vec4 clip = G.proj * vec4(pos, 1.0);
+        if (clip.w <= 0.0) {
+            break;
+        }
+        vec2 suv = clip.xy / clip.w * 0.5 + 0.5;
+        if (!onScreen(suv)) {
+            break;
+        }
+        float sceneDist = linearDepth(texture(sceneDepth, suv).r);
+        float rayDist = -pos.z;
+        if (rayDist > sceneDist && rayDist - sceneDist < stepLen * 2.0 + 0.25) {
+            float fluidDist = texture(gbuffer, suv).w;
+            if (fluidDist > 0.0 && fluidDist < sceneDist - 0.02) {
+                break;
+            }
+            vec2 edge = smoothstep(vec2(0.0), vec2(0.08), suv) * (1.0 - smoothstep(vec2(0.92), vec2(1.0), suv));
+            hit = edge.x * edge.y;
+            return texture(sceneColor, suv).rgb;
+        }
+    }
+    return vec3(0.0);
+}
+
+float hash31(vec3 p) {
+    ivec3 c = ivec3(floor(p));
+    return float(hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u)) * (1.0 / 4294967295.0);
+}
+
+float vnoise(vec3 p) {
+    vec3 b = floor(p);
+    vec3 f = p - b;
+    f = f * f * (3.0 - 2.0 * f);
+    float a = mix(hash31(b), hash31(b + vec3(1, 0, 0)), f.x);
+    float c = mix(hash31(b + vec3(0, 1, 0)), hash31(b + vec3(1, 1, 0)), f.x);
+    float d = mix(hash31(b + vec3(0, 0, 1)), hash31(b + vec3(1, 0, 1)), f.x);
+    float e = mix(hash31(b + vec3(0, 1, 1)), hash31(b + vec3(1, 1, 1)), f.x);
+    return mix(mix(a, c, f.y), mix(d, e, f.y), f.z);
+}
+
+vec3 turbulence(vec3 world, float footprint) {
+    vec3 g = vec3(0.0);
+    float t = G.simB.z;
+    float freq = 3.0;
+    float amp = 1.0;
+    for (int o = 0; o < 4; o++) {
+        float fade = smoothstep(1.5, 4.0, 1.0 / (freq * max(footprint, 1e-5)));
+        if (fade <= 0.0) {
+            break;
+        }
+        vec3 p = world * freq + vec3(0.0, t * (0.9 + 0.4 * float(o)), t * 0.3);
+        const float E = 0.3;
+        float c = vnoise(p);
+        g += amp * fade * vec3(vnoise(p + vec3(E, 0, 0)) - c, vnoise(p + vec3(0, E, 0)) - c, vnoise(p + vec3(0, 0, E)) - c) / E;
+        freq *= 2.1;
+        amp *= 0.55;
+    }
+    return g;
+}
+
+const float DROP_TINT_PATH = 0.3;
+const vec3 TINT_ABSORB = vec3(1.6, 0.55, 0.14);
+const vec3 TINT_SCATTER = vec3(0.03, 0.12, 0.3);
+
+vec3 waterAbsorb() {
+    return mix(ULTRA_ABSORB, TINT_ABSORB, clamp(G.ultraD.x, 0.0, 3.0));
+}
+
+vec3 waterScatter() {
+    return mix(ULTRA_SCATTER * max(G.ultraB.y, 0.0), TINT_SCATTER, clamp(G.ultraD.x, 0.0, 3.0));
+}
+
+vec3 background(vec3 f, vec3 dirW, vec2 fallbackUv, bool hitSolid, float depthInWater) {
+    vec3 v = fineToView(f);
+    vec2 uv = uvOf(v);
+    if (v.z < -0.05 && onScreen(uv)) {
+        float sceneDist = linearDepth(texture(sceneDepth, uv).r);
+        float rayDist = -v.z;
+        vec3 c;
+        if (sceneDist < rayDist - 0.6 && !hitSolid) {
+            c = dirW.y > 0.2 ? skyDome(dirW) : texture(sceneColor, fallbackUv).rgb;
+        } else if (sceneDist < rayDist - 0.6) {
+            c = texture(sceneColor, fallbackUv).rgb;
+        } else {
+            c = texture(sceneColor, uv).rgb;
+        }
+        if (hitSolid) {
+            vec3 world = G.misc.yzw + fineToRel(f);
+            float lit = smoothstep(0.08, 0.45, depthInWater);
+            c *= mix(1.0, causticAt(world), lit);
+        }
+        return c;
+    }
+    return dirW.y > 0.0 ? skyDome(dirW) : texture(sceneColor, fallbackUv).rgb;
+}
+
+uvec2 packColor(vec3 c, float a) {
+    return uvec2(packHalf2x16(c.rg), packHalf2x16(vec2(c.b, a)));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy) + pc.a.xy;
+    if (gl_GlobalInvocationID.x >= uint(pc.a.z) || gl_GlobalInvocationID.y >= uint(pc.a.w)) {
+        return;
+    }
+    int width = int(G.screen.x + 0.5);
+    vec2 uv = (vec2(px) + 0.5) * G.screen.zw;
+    vec4 gb = texture(gbuffer, uv);
+    float fd = gb.w;
+    if (fd <= 0.0) {
+        return;
+    }
+    vec4 mat = texelFetch(materialTex, px, 0);
+    if (!(mat.r > 0.1 && mat.r < 0.5) || mat.a > 1.5 || mat.a < -0.01) {
+        return;
+    }
+    float sceneDev = texture(sceneDepth, uv).r;
+    float sceneDist = linearDepth(sceneDev);
+    if (fd >= sceneDist) {
+        return;
+    }
+    vec3 Pv = viewPosAt(uv, fd);
+    vec3 dir = normalize(mat3(G.invView) * normalize(Pv));
+    bool bead = mat.r > 0.215 && mat.r < 0.26;
+    vec3 f0 = viewToFine(Pv);
+    vec3 lo = vec3(G.fineBoxMin.xyz) - 2.0;
+    vec3 hi = vec3(G.fineBoxMax.xyz) + 2.0;
+    if (any(lessThan(f0, lo)) || any(greaterThan(f0, hi))) {
+        return;
+    }
+    float iso = G.surf.x;
+    float S = fineS();
+    float toBlocks = G.domainOrigin.w / S;
+
+    vec3 a = f0 - dir * 3.0;
+    bool startsInside = false;
+    if (densAt(a) > iso && !solidAt(a)) {
+        a = f0 - dir * 6.0;
+        startsInside = densAt(a) > iso && !solidAt(a);
+    }
+    bool found = false;
+    vec3 hit = f0;
+    float searchSteps = startsInside || bead ? 0.0 : 12.0 + 2.5 * S * G.camGrid.w;
+    for (int k = 0; k < int(searchSteps); k++) {
+        vec3 b = a + dir * 0.5;
+        if (densAt(b) > iso && !solidAt(b)) {
+            vec3 l = a;
+            vec3 h = b;
+            for (int j = 0; j < 6; j++) {
+                vec3 m = 0.5 * (l + h);
+                if (densAt(m) > iso && !solidAt(m)) {
+                    h = m;
+                } else {
+                    l = m;
+                }
+            }
+            hit = 0.5 * (l + h);
+            found = true;
+            break;
+        }
+        a = b;
+    }
+    if (!found) {
+        hit = f0;
+    }
+    vec3 hitView = fineToView(hit);
+    float hitDist = length(hitView);
+    vec3 world = G.misc.yzw + fineToRel(hit);
+    float footprint = 2.0 * hitDist / max(G.proj[1][1] * G.screen.y, 1e-4);
+    vec2 bs = mat.gb;
+    vec3 light = vanillaLight(bs);
+    float sunLit = smoothstep(0.5, 0.95, bs.y) * G.sunDir.w;
+    vec3 L = sunWorld();
+
+    vec3 flow = flowAt(hit);
+    float speed = length(flow);
+    float motion = smoothstep(0.8, 3.0, speed);
+    vec3 n = smoothNormal(hit, -dir, motion);
+    if (dot(n, dir) > 0.0) {
+        n = -n;
+    }
+    if (bead) {
+        n = normalize(mat3(G.invView) * gb.xyz);
+        if (dot(n, dir) > 0.0) {
+            n = -n;
+        }
+    }
+    float filmDepth = bead ? -1.0 : filmDepthBelow(hit);
+    if (filmDepth >= 0.0) {
+        vec3 up = vec3(0.0, 1.0, 0.0);
+        if (dot(up, dir) < -0.02) {
+            n = normalize(mix(n, up, (1.0 - 0.6 * smoothstep(0.1, 0.35, filmDepth)) * (1.0 - 0.5 * motion)));
+        }
+    }
+    float air = airAt(hit);
+    float churn = clamp(air * 0.12 * G.ultraD.y, 0.0, 1.0);
+    float detail = max(G.ultraD.z, 0.0);
+    float veins = ultraFoamVeins(world, G.simB.z, footprint);
+    vec2 slope = ultraRippleSlope(world.xz, G.simB.z, footprint / max(abs(dot(n, dir)), 0.05)) * (1.0 - churn);
+    vec3 nd = ultraRippled(n, slope);
+    float vertical = ultraVertical(n);
+    vec3 flowDir = speed > 0.05 ? flow / speed : vec3(0.0);
+    vec3 wq = world - flowDir * dot(world, flowDir) * 0.6 * motion;
+    vec3 tg = turbulence(wq, footprint) * (0.05 + 0.35 * motion + 0.6 * churn * mix(0.6, 1.3, clamp(veins * 0.5, 0.0, 1.0)))
+        * detail * 0.35 * (1.0 - vertical);
+    nd = normalize(nd - (tg - nd * dot(tg, nd)));
+    if (dot(nd, dir) < -0.04 && !bead) {
+        n = nd;
+    }
+
+    float sheetFoam = 0.0;
+    if (vertical > 0.01 && !bead) {
+        vec3 sheetN = ultraSheetNormal(n);
+        float fall = fallHeight(hit, sheetN);
+        float flowing = 1.0 - smoothstep(0.3, 0.75, sheetThickness(hit, sheetN));
+        vec3 sn = ultraSheetDetail(sheetN, world, fall, flowing, G.simB.z, footprint, sheetFoam);
+        sheetFoam *= vertical;
+        vec3 blended = normalize(mix(n, sn, vertical));
+        if (dot(blended, dir) < -0.02) {
+            n = blended;
+        }
+    }
+    float cosI = clamp(dot(n, -dir), 0.0, 1.0);
+    float F = ultraFresnel(max(cosI, 0.22), 1.0 / ULTRA_ETA);
+
+    vec3 R = reflect(dir, n);
+    vec3 Rv = mat3(G.view) * R;
+    vec3 nv = mat3(G.view) * n;
+    float ssrHit;
+    vec3 ssr = traceSSR(hitView + nv * 0.05, Rv, ssrHit);
+    float skyVis = smoothstep(0.0, 0.7, bs.y);
+    vec3 sky = skyDome(R) * skyVis + light * 0.06 * (1.0 - skyVis);
+    vec3 reflection = mix(sky, ssr, ssrHit);
+
+    vec3 sigmaA = waterAbsorb();
+    vec3 sigmaS = waterScatter();
+
+    float airK = 0.2 * max(G.ultraD.y, 0.0);
+    vec3 bodyLight = light * (0.55 + 0.45 * dayFactor()) + vec3(1.0, 0.95, 0.85) * sunLit * 0.6;
+
+    vec3 foamLight = (light * 0.8 + vec3(1.0, 0.95, 0.85) * sunLit * 0.3) * vec3(0.9, 0.95, 1.0) * clamp(G.ultraE.x, 0.0, 1.5);
+    vec3 throughput = vec3(1.0);
+    vec3 inScatter = vec3(0.0);
+    vec3 d = refract(dir, n, 1.0 / ULTRA_ETA);
+    if (dot(d, d) < 1e-6) {
+        d = reflect(dir, n);
+    }
+    d = normalize(d);
+    vec3 p = hit + d * 0.6;
+    bool inside = true;
+    bool hitSolid = false;
+    float waterPath = 0.0;
+    float waterDepth = 0.0;
+    int interfaces = 1;
+    int maxSteps = max(int(G.ultraD.w + 0.5), 8);
+    if (bead) {
+        vec3 sigmaT = sigmaA + sigmaS;
+        vec3 tr = exp(-sigmaT * DROP_TINT_PATH);
+        inScatter = sigmaS * bodyLight / max(sigmaT, vec3(1e-5)) * (1.0 - tr);
+        throughput = tr;
+        d = normalize(mix(dir, d, 0.15));
+        inside = false;
+        waterPath = DROP_TINT_PATH;
+        p = hit + d * 1.0;
+    }
+    if (filmDepth >= 0.0) {
+        vec3 dd = d;
+        if (dd.y > -0.3) {
+            dd = normalize(vec3(dd.x, -0.3, dd.z));
+        }
+        float path = filmDepth / -dd.y;
+        float aer = max(airAt(hit) - 1.5, 0.0) * airK * veins;
+        vec3 sigmaT = sigmaA + sigmaS + aer;
+        vec3 tr = exp(-sigmaT * path);
+        inScatter = (sigmaS * bodyLight + aer * foamLight) / max(sigmaT, vec3(1e-5)) * (1.0 - tr);
+        throughput = tr;
+        waterPath = path;
+        waterDepth = filmDepth;
+        p = hit + dd * (path / toBlocks);
+        d = dd;
+        hitSolid = true;
+        maxSteps = 0;
+    }
+    for (int s = 0; s < maxSteps; s++) {
+        float stepLen = inside ? 1.0 : 1.5;
+        vec3 q = p + d * stepLen;
+        if (outsideGrid(q)) {
+            p = q;
+            break;
+        }
+        if (solidAt(q)) {
+            vec3 l = p;
+            vec3 h = q;
+            for (int j = 0; j < 5; j++) {
+                vec3 m = 0.5 * (l + h);
+                if (solidAt(m)) {
+                    h = m;
+                } else {
+                    l = m;
+                }
+            }
+            p = l;
+            hitSolid = true;
+            break;
+        }
+        float dq = densAt(q);
+        bool nowInside = dq > iso;
+        if (inside) {
+            float ds = stepLen * toBlocks;
+            waterPath += ds;
+            waterDepth += ds * abs(d.y);
+            float aer = max(airAt(q) - 1.5, 0.0) * airK;
+            if (aer > 0.0) {
+                aer *= ultraFoamVeins(G.misc.yzw + fineToRel(q), G.simB.z, footprint + waterPath * 0.02);
+            }
+            vec3 sigmaT = sigmaA + sigmaS + aer;
+            vec3 tr = exp(-sigmaT * ds);
+            vec3 source = (sigmaS * bodyLight * exp(-sigmaA * (waterPath * 0.4 + waterDepth * 0.8)) + aer * foamLight)
+                / max(sigmaT, vec3(1e-5));
+            inScatter += throughput * source * (1.0 - tr);
+            throughput *= tr;
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.003) {
+                p = q;
+                break;
+            }
+        }
+        if (inside && !nowInside && (densAt(q + d) > iso || densAt(q + d * 2.0) > iso)) {
+            p = q;
+            continue;
+        }
+        if (nowInside != inside) {
+            vec3 l = p;
+            vec3 h = q;
+            for (int j = 0; j < 5; j++) {
+                vec3 m = 0.5 * (l + h);
+                if ((densAt(m) > iso) == inside) {
+                    l = m;
+                } else {
+                    h = m;
+                }
+            }
+            vec3 c = 0.5 * (l + h);
+            vec3 nOut = outwardNormal(c, -d);
+            if (inside) {
+                vec3 N = -nOut;
+                if (dot(N, d) > 0.0) {
+                    N = -N;
+                }
+                vec3 t = refract(d, N, ULTRA_ETA);
+                if (dot(t, t) < 1e-6) {
+                    d = normalize(reflect(d, N));
+                    p = l;
+                    interfaces++;
+                    if (interfaces > 8) {
+                        break;
+                    }
+                    continue;
+                }
+                throughput *= 1.0 - ultraFresnel(clamp(dot(-d, N), 0.0, 1.0), ULTRA_ETA);
+                d = normalize(t);
+                inside = false;
+            } else {
+                vec3 N = nOut;
+                if (dot(N, d) > 0.0) {
+                    N = -N;
+                }
+                throughput *= 1.0 - ultraFresnel(clamp(dot(-d, N), 0.0, 1.0), 1.0 / ULTRA_ETA);
+                vec3 t = refract(d, N, 1.0 / ULTRA_ETA);
+                d = normalize(dot(t, t) > 1e-6 ? t : reflect(d, N));
+                inside = true;
+            }
+            p = h + d * 0.3;
+            interfaces++;
+            if (interfaces > 8) {
+                break;
+            }
+            continue;
+        }
+        p = q;
+    }
+    vec3 back = background(p, d, uv, hitSolid, waterPath);
+    if (hitSolid) {
+        float down = waterDepth * (0.55 / max(L.y, 0.35) * sunLit + 1.15 * (1.0 - sunLit));
+        back *= exp(-sigmaA * down);
+    }
+    vec3 transmitted = inScatter + throughput * back;
+
+    float film = 1.0 - smoothstep(0.03, 0.25, waterPath);
+    transmitted = mix(transmitted, texture(sceneColor, uv).rgb * 0.86, film * 0.5);
+
+    vec3 color = mix(transmitted, reflection, F);
+    if (sheetFoam > 0.01) {
+        vec3 whiteLight = (light * 0.72 + vec3(1.0, 0.95, 0.85) * sunLit * 0.12) * vec3(0.9, 0.94, 0.97) * clamp(G.ultraE.x, 0.0, 1.5);
+        color = mix(color, whiteLight, clamp(sheetFoam * 0.8 * mix(0.6, 1.4, clamp(veins * 0.5, 0.0, 1.0)), 0.0, 0.95));
+    }
+
+    if (G.sunDir.w > 0.0 && dot(n, L) > 0.0) {
+        vec3 H = normalize(L - dir);
+        float NoH = max(dot(n, H), 0.0);
+        float NoL = max(dot(n, L), 0.0);
+        float FH = ultraFresnel(max(dot(-dir, H), 0.0), 1.0 / ULTRA_ETA);
+        float rough = clamp(0.035 + footprint * 0.25 + churn * 0.05, 0.025, 0.5);
+        float a2 = rough * rough * rough * rough;
+        float den = NoH * NoH * (a2 - 1.0) + 1.0;
+        float D = a2 / max(PI * den * den, 1e-9);
+        float wide = 0.22 + footprint * 0.25;
+        float w2 = wide * wide * wide * wide;
+        float denW = NoH * NoH * (w2 - 1.0) + 1.0;
+        float Dw = w2 / max(PI * denW * denW, 1e-9);
+        float vis = FH / (4.0 * max(cosI, 0.05)) * NoL;
+        color += vec3(1.0, 0.95, 0.85) * (min(D * vis, 120.0) + min(Dw * vis, 3.0) * 0.6) * sunLit;
+    }
+    traced[px.x + px.y * width] = packColor(max(color, vec3(0.0)), 1.0);
+}

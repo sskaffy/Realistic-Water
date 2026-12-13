@@ -1,0 +1,34 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer SimTiles { uint simTiles[]; };
+layout(std430, binding = 2) writeonly buffer Count { int cellCount[]; };
+layout(std430, binding = 3) writeonly buffer Dens { int cellDens[]; };
+layout(std430, binding = 4) writeonly buffer Ww0 { int ww0[]; };
+layout(std430, binding = 5) writeonly buffer Ww1 { int ww1[]; };
+layout(std430, binding = 6) writeonly buffer Heat { int cellHeat[]; };
+layout(std430, binding = 7) writeonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 8) readonly buffer Static { uint staticSolid[]; };
+#include "sim_tiles.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int t = int(GID_U);
+    uint k = uint(t) >> 9;
+    if (k >= simTiles[1]) {
+        return;
+    }
+    int l = t & 511;
+    ivec3 c = simTileOrigin(int(simTiles[SIM_TILE_LIST + uint(pc.a.x) + k])) + ivec3(l & 7, (l >> 3) & 7, l >> 6);
+    if (any(greaterThanEqual(c, G.dims.xyz))) {
+        return;
+    }
+    int i = cellIndex(c);
+    cellCount[i] = 0;
+    cellDens[i] = 0;
+    ww0[i] = 0;
+    ww1[i] = 0;
+    cellHeat[i] = 0;
+    cellFlags[i] = staticSolid[i] != 0u ? CELL_SOLID : CELL_AIR;
+}

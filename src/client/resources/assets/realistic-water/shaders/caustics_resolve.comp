@@ -1,0 +1,30 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Fresh { uint fresh[]; };
+layout(std430, binding = 2) buffer Smoothed { uint smoothed[]; };
+
+layout(push_constant) uniform PC { ivec4 a; vec4 b; } pc;
+
+uint blend(uint was, uint now, float a) {
+    float m = mix(float(was), float(now), a);
+    return now > was ? uint(ceil(m)) : uint(floor(m));
+}
+
+void main() {
+    uint t = GID_U;
+    if (t >= uint(pc.a.x)) {
+        return;
+    }
+    uint i = t * 2u;
+    uint f0 = fresh[i];
+    uint s0 = smoothed[i];
+    float a = clamp(pc.b.x, 0.0, 1.0);
+    uint wet = min(blend(s0 & 0x3FFFFFu, f0 & 0x3FFFFFu, a), 0x3FFFFFu);
+    uint dry = min(blend(s0 >> 22, f0 >> 22, a), 1023u);
+    smoothed[i] = wet | (dry << 22);
+    if (f0 != 0u) {
+        smoothed[i + 1u] = fresh[i + 1u];
+    }
+}

@@ -28,6 +28,8 @@ How to use:
 
 ### What the mod contains:
 
+- Ultra realistic water (THE NEW TYPE OF WATER THAT JUST GOT ADDED)
+- New "/water render" gui and features for blender level water 
 - Realistic water
 - Custom liquids
 - Small Bucket of Realistic water (puts down only 1 block of realistic water instead of an infinite source)
@@ -73,16 +75,13 @@ How to use:
 
 #
 
-**Realistic Blocks:**
+**Images of stuff:**
+
+![Project Screenshot](images/2.png)
 
 ![Project Screenshot](images/3.png)
 
-**Realistic Water:**
-
 ![Project Screenshot](images/4.png)
 
-**Wobbly Slime and Honey:**
-
-![Project Screenshot](images/5.png)
 
 Credits: https://github.com/claude, https://github.com/eva-akselrad, https://www.youtube.com/@axocali

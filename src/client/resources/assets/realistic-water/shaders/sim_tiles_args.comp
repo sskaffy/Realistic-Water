@@ -1,0 +1,17 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 1) buffer SimTiles { uint simTiles[]; };
+
+void writeArgs(int at, uint groups) {
+    uint x = min(groups, 65535u);
+    simTiles[at] = x;
+    simTiles[at + 1] = x == 0u ? 1u : (groups + x - 1u) / x;
+    simTiles[at + 2] = 1u;
+}
+
+void main() {
+    writeArgs(4, 2u * simTiles[0]);
+    writeArgs(8, 2u * simTiles[1]);
+}

@@ -1,0 +1,31 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer OctOk { uint octOk[]; };
+layout(std430, binding = 2) readonly buffer Flags { uint cellFlags[]; };
+layout(std430, binding = 3) readonly buffer List { uint list[]; };
+layout(std430, binding = 4) readonly buffer P { float p[]; };
+layout(std430, binding = 5) writeonly buffer Q { float q[]; };
+layout(std430, binding = 6) writeonly buffer Partials { float partials[]; };
+#define OCT_VALUE(i) p[i]
+#include "octree_ops.glsl"
+#include "octree_cg.glsl"
+
+void main() {
+    int l;
+    ivec3 C;
+    int idx;
+    float pq = 0.0;
+    if (octLeaf(l, C, idx)) {
+        float diag;
+        float off;
+        octStencil(l, C, diag, off);
+        float pc = p[idx];
+        float qv = diag * pc - off;
+        q[idx] = qv;
+        pq = pc * qv;
+    }
+    octPartial(pq);
+}

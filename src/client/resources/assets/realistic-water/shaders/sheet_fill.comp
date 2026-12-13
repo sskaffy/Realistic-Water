@@ -13,9 +13,17 @@ layout(std430, binding = 3) buffer Result { float result[]; };
 layout(std430, binding = 6) buffer ResultHi { float resultHi[]; };
 #define RESULT_AT(i) (uint(i) < SPLIT_FINE ? result[uint(i)] : resultHi[uint(i) - SPLIT_FINE])
 #define RESULT_SET(i, v) { uint s_result = uint(i); if (s_result < SPLIT_FINE) { result[s_result] = (v); } else { resultHi[s_result - SPLIT_FINE] = (v); } }
+layout(std430, binding = 7) readonly buffer WideMask { uint wideMask[]; };
+#include "fine_mask.glsl"
+layout(std430, binding = 8) readonly buffer Static { uint staticSolid[]; };
 layout(push_constant) uniform PC { ivec4 a; vec4 b; } pc;
 
 const int TAPS = 6;
+
+bool solidVoxel(ivec3 p) {
+    ivec3 c = p / G.fine.w;
+    return all(greaterThanEqual(p, ivec3(0))) && inGrid(c) && staticSolid[cellIndex(c)] != 0u;
+}
 
 float densAt(ivec3 p) {
     return inFine(p) ? DENS_AT(fineIndex(p)) : 0.0;
@@ -41,6 +49,9 @@ void main() {
     }
     ivec3 bd = G.fineBoxMax.xyz - G.fineBoxMin.xyz;
     ivec3 p = G.fineBoxMin.xyz + ivec3(t % bd.x, (t / bd.x) % bd.y, t / (bd.x * bd.y));
+    if (pc.a.w != 0 && outsideWideMask(p)) {
+        return;
+    }
     int i = fineIndex(p);
     int pass = pc.a.x;
     if (pass == 2) {
@@ -53,8 +64,14 @@ void main() {
     float norm = 1.0;
     for (int k = 1; k <= TAPS; k++) {
         float w = exp(-float(k * k) * inv2s2);
-        sum += w * (pass == 0 ? sheetAt(p + k * e) + sheetAt(p - k * e) : wideAt(p + k * e) + wideAt(p - k * e));
-        norm += 2.0 * w;
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            ivec3 q = p + sgn * k * e;
+            if (solidVoxel(q)) {
+                continue;
+            }
+            sum += w * (pass == 0 ? sheetAt(q) : wideAt(q));
+            norm += w;
+        }
     }
     float blurred = sum / norm;
     if (pass == 0) {
@@ -67,6 +84,9 @@ void main() {
         r = max(blurred, mix(v, blurred, 0.5));
         if (v > G.surf.x) {
             r = max(r, G.surf.x + 0.04);
+        }
+        if (blurred > 0.6 * G.surf.x) {
+            r = max(r, G.surf.x + 0.03 * smoothstep(0.6 * G.surf.x, 0.85 * G.surf.x, blurred));
         }
     }
     RESULT_SET(i, r);

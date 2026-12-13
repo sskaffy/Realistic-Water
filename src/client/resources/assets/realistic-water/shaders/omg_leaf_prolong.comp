@@ -1,0 +1,33 @@
+#version 450
+
+#include "common.glsl"
+#include "octree.glsl"
+#include "omg.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer List { uint list[]; };
+layout(std430, binding = 2) readonly buffer MgX { float mgX[]; };
+layout(std430, binding = 3) buffer Z { float z[]; };
+
+void main() {
+    uint t = GID_U;
+    if (t >= list[0]) {
+        return;
+    }
+    uint e = list[OCT_LIST + t];
+    int l = octLevelOf(e);
+    int idx = octIdxOf(e);
+    ivec3 C = octCoord(l, idx - octOffset(l));
+    float add;
+    if (l == 0) {
+        add = mgX[omgIndex(1, C >> 1)];
+    } else {
+        int s = 1 << (l - 1);
+        ivec3 base = C * s;
+        float sum = 0.0;
+        for (int j = 0; j < s * s * s; j++) {
+            sum += mgX[omgIndex(1, base + ivec3(j % s, (j / s) % s, j / (s * s)))];
+        }
+        add = sum / float(s * s * s);
+    }
+    z[idx] += add;
+}

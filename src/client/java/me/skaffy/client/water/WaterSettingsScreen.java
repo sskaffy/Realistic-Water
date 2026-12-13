@@ -41,6 +41,7 @@ public class WaterSettingsScreen extends OptionsSubScreen {
 
 	public static void tick(Minecraft mc) {
 		me.skaffy.client.liquid.LiquidEditorScreen.tick(mc);
+		RenderScreen.tick(mc);
 		if (openPending) {
 			openPending = false;
 			mc.gui.setScreen(new WaterSettingsScreen(mc.gui.screen(), lastCategory));
@@ -85,10 +86,18 @@ public class WaterSettingsScreen extends OptionsSubScreen {
 		Button liquids = Button.builder(Component.literal("Custom liquids..."), button -> this.minecraft.gui.setScreen(new me.skaffy.client.liquid.LiquidEditorScreen(() -> new WaterSettingsScreen(this.lastScreen, this.category)))).build();
 		liquids.setTooltip(Tooltip.create(Component.literal("Make your own liquids: pick a kind, a colour and a few settings, then take a bucket of it. Also /water liquids.")));
 		buttons.addChild(liquids);
+		Button render = Button.builder(Component.literal("Render..."), button -> this.minecraft.gui.setScreen(new RenderScreen(new WaterSettingsScreen(this.lastScreen, this.category), null)))
+			.width(80).build();
+		render.setTooltip(Tooltip.create(Component.literal("Recording and rendering videos: replay quality, keys and your PC's memory. Also /water render.")));
+		buttons.addChild(render);
 		buttons.addChild(Button.builder(CommonComponents.GUI_DONE, button -> this.onClose()).build());
 	}
 
 	private AbstractWidget widget(WaterSettingsInfo.Info info) {
+		return createWidget(this.font, info, () -> this.minecraft.gui.setScreen(new WaterSettingsScreen(this.lastScreen, this.category)));
+	}
+
+	static AbstractWidget createWidget(net.minecraft.client.gui.Font font, WaterSettingsInfo.Info info, Runnable reopenOnModeChange) {
 		AbstractWidget widget = switch (info.kind()) {
 			case SWITCH -> CycleButton.onOffBuilder(Boolean.parseBoolean(value(info.name())))
 				.create(Component.literal(info.label()), (button, on) -> set(info.name(), on.toString()));
@@ -100,12 +109,12 @@ public class WaterSettingsScreen extends OptionsSubScreen {
 					.create(Component.literal(info.label()), (button, picked) -> {
 						set(info.name(), String.valueOf(options.indexOf(picked)));
 						if ("performanceMode".equals(info.name())) {
-							this.minecraft.gui.setScreen(new WaterSettingsScreen(this.lastScreen, this.category));
+							reopenOnModeChange.run();
 						}
 					});
 			}
 			case TEXT -> {
-				EditBox box = new EditBox(this.font, 150, 20, Component.literal(info.label()));
+				EditBox box = new EditBox(font, 150, 20, Component.literal(info.label()));
 				box.setMaxLength(1024);
 				box.setValue(value(info.name()));
 				box.setHint(Component.literal(info.label()).withStyle(ChatFormatting.DARK_GRAY));

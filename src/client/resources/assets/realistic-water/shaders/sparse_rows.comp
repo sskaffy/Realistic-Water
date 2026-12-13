@@ -1,0 +1,31 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Parts { Particle parts[]; };
+layout(std430, binding = 2) readonly buffer PartsHi { Particle partsHi[]; };
+#define PART_AT(i) (uint(i) < SPLIT_PART ? parts[uint(i)] : partsHi[uint(i) - SPLIT_PART])
+layout(std430, binding = 3) readonly buffer Counters { uint counters[]; };
+layout(std430, binding = 4) readonly buffer Spray { Particle spray[]; };
+layout(std430, binding = 5) buffer Rows { uint rows[]; };
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void mark(vec3 xs) {
+    ivec3 c = clamp(ivec3(floor(xs)), ivec3(0), ivec3(NX - 1, NY - 1, NZ - 1));
+    rows[uint(c.y + NY * c.z)] = 1u;
+}
+
+void main() {
+    uint fluid = min(counters[pc.a.x], uint(pc.a.z));
+    uint sprayCount = min(counters[pc.a.y], uint(pc.a.w));
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < fluid; i += stride) {
+        Particle p = PART_AT(i);
+        if (p.pos.w >= 0.0) {
+            mark(p.pos.xyz);
+        }
+    }
+    for (uint i = gl_GlobalInvocationID.x; i < sprayCount; i += stride) {
+        mark(spray[i].pos.xyz);
+    }
+}

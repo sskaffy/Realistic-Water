@@ -1,0 +1,18 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 1) in;
+layout(std430, binding = 1) buffer TileList { uint tiles[]; };
+
+void writeArgs(int at, uint groups) {
+    uint x = min(groups, 65535u);
+    tiles[at] = x;
+    tiles[at + 1] = x == 0u ? 1u : (groups + x - 1u) / x;
+    tiles[at + 2] = 1u;
+}
+
+void main() {
+    uint n = tiles[0];
+    writeArgs(4, 2u * n);
+    writeArgs(8, n);
+}

@@ -103,6 +103,17 @@ public final class ModContent {
 	public static final Item SMALL_REALISTIC_WATER_BUCKET = Registry.register(BuiltInRegistries.ITEM, SMALL_REALISTIC_WATER_BUCKET_KEY, new SmallWaterBucketItem(
 		REALISTIC_WATER, new Item.Properties().craftRemainder(Items.BUCKET).stacksTo(1).setId(SMALL_REALISTIC_WATER_BUCKET_KEY)));
 
+	public static final ResourceKey<Item> ULTRA_REALISTIC_WATER_BUCKET_KEY = ResourceKey.create(Registries.ITEM, RealisticWater.id("ultra_realistic_water_bucket"));
+	public static final Item ULTRA_REALISTIC_WATER_BUCKET = Registry.register(BuiltInRegistries.ITEM, ULTRA_REALISTIC_WATER_BUCKET_KEY, new SmallWaterBucketItem(
+		REALISTIC_WATER, new Item.Properties().craftRemainder(Items.BUCKET).stacksTo(1).setId(ULTRA_REALISTIC_WATER_BUCKET_KEY),
+		() -> me.skaffy.net.WaterSyncPayload.ultraSpring()));
+
+	public static final ResourceKey<Item> SMALL_ULTRA_REALISTIC_WATER_BUCKET_KEY = ResourceKey.create(Registries.ITEM,
+		RealisticWater.id("small_ultra_realistic_water_bucket"));
+	public static final Item SMALL_ULTRA_REALISTIC_WATER_BUCKET = Registry.register(BuiltInRegistries.ITEM, SMALL_ULTRA_REALISTIC_WATER_BUCKET_KEY,
+		new SmallWaterBucketItem(REALISTIC_WATER, new Item.Properties().craftRemainder(Items.BUCKET).stacksTo(1).setId(SMALL_ULTRA_REALISTIC_WATER_BUCKET_KEY),
+			() -> me.skaffy.net.WaterSyncPayload.stateFor(8 | me.skaffy.net.WaterSyncPayload.ULTRA_BIT)));
+
 	public static final FlowingFluid FLOWING_REALISTIC_LAVA = Registry.register(
 		BuiltInRegistries.FLUID, RealisticWater.id("flowing_realistic_lava"), new RealisticLavaFluid.Flowing());
 	public static final FlowingFluid REALISTIC_LAVA = Registry.register(
@@ -190,6 +201,30 @@ public final class ModContent {
 	public static final Item INFINITE_CUSTOM_LIQUID_BUCKET = Registry.register(BuiltInRegistries.ITEM, INFINITE_CUSTOM_LIQUID_BUCKET_KEY,
 		new me.skaffy.item.CustomLiquidBucketItem(CUSTOM_LIQUID, new Item.Properties().craftRemainder(Items.BUCKET).stacksTo(1)
 			.component(net.minecraft.core.component.DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true).setId(INFINITE_CUSTOM_LIQUID_BUCKET_KEY), true));
+
+	public static final ResourceKey<Block> CUSTOM_GLASS_KEY = ResourceKey.create(Registries.BLOCK, RealisticWater.id("custom_glass"));
+	public static final Block CUSTOM_GLASS = Registry.register(BuiltInRegistries.BLOCK, CUSTOM_GLASS_KEY, new me.skaffy.block.CustomGlassBlock(
+		BlockBehaviour.Properties.of()
+			.instrument(NoteBlockInstrument.HAT)
+			.strength(0.3F)
+			.sound(SoundType.GLASS)
+			.noLootTable()
+			.isValidSpawn((state, level, pos, type) -> false)
+			.isRedstoneConductor((state, level, pos) -> false)
+			.isSuffocating((state, level, pos) -> false)
+			.isViewBlocking((state, level, pos, box) -> false)
+			.setId(CUSTOM_GLASS_KEY)
+	));
+
+	public static final ResourceKey<Item> CUSTOM_GLASS_ITEM_KEY = ResourceKey.create(Registries.ITEM, RealisticWater.id("custom_glass"));
+	public static final Item CUSTOM_GLASS_ITEM = registerCustomGlassItem();
+
+	private static Item registerCustomGlassItem() {
+		me.skaffy.item.CustomGlassItem item = new me.skaffy.item.CustomGlassItem(CUSTOM_GLASS,
+			new Item.Properties().useBlockDescriptionPrefix().setId(CUSTOM_GLASS_ITEM_KEY));
+		item.registerBlocks(Item.BY_BLOCK, item);
+		return Registry.register(BuiltInRegistries.ITEM, CUSTOM_GLASS_ITEM_KEY, item);
+	}
 
 	public static final ResourceKey<Block> REALISTIC_SAND_KEY = ResourceKey.create(Registries.BLOCK, RealisticWater.id("realistic_sand"));
 	public static final Block REALISTIC_SAND = Registry.register(BuiltInRegistries.BLOCK, REALISTIC_SAND_KEY, new RealisticSandBlock(
@@ -617,6 +652,8 @@ public final class ModContent {
 			DispenserBlock.DISPENSER_REGISTRY.get(Items.WATER_BUCKET), "Water bucket dispenser behavior");
 		DispenserBlock.registerBehavior(REALISTIC_WATER_BUCKET, waterBucketBehavior);
 		DispenserBlock.registerBehavior(SMALL_REALISTIC_WATER_BUCKET, waterBucketBehavior);
+		DispenserBlock.registerBehavior(ULTRA_REALISTIC_WATER_BUCKET, waterBucketBehavior);
+		DispenserBlock.registerBehavior(SMALL_ULTRA_REALISTIC_WATER_BUCKET, waterBucketBehavior);
 		DispenserBlock.registerBehavior(CUSTOM_LIQUID_BUCKET, waterBucketBehavior);
 		DispenserBlock.registerBehavior(INFINITE_CUSTOM_LIQUID_BUCKET, waterBucketBehavior);
 		DispenserBlock.registerProjectileBehavior(REALISTIC_SNOWBALL_ITEM);
@@ -632,6 +669,8 @@ public final class ModContent {
 			.register(output -> {
 				output.insertAfter(Items.WATER_BUCKET, REALISTIC_WATER_BUCKET);
 				output.insertAfter(REALISTIC_WATER_BUCKET, SMALL_REALISTIC_WATER_BUCKET);
+				output.insertAfter(SMALL_REALISTIC_WATER_BUCKET, ULTRA_REALISTIC_WATER_BUCKET);
+				output.insertAfter(ULTRA_REALISTIC_WATER_BUCKET, SMALL_ULTRA_REALISTIC_WATER_BUCKET);
 				output.insertAfter(Items.LAVA_BUCKET, REALISTIC_LAVA_BUCKET);
 				output.insertAfter(REALISTIC_LAVA_BUCKET, REALISTIC_SLIME_BUCKET);
 				output.insertAfter(REALISTIC_SLIME_BUCKET, CONVERTER);

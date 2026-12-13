@@ -1,0 +1,36 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Marks { uint marks[]; };
+layout(std430, binding = 2) buffer State { uint state[]; };
+layout(std430, binding = 3) buffer SimTiles { uint simTiles[]; };
+#include "sim_tiles.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int t = int(GID_U);
+    int maxTiles = pc.a.x;
+    if (t >= maxTiles) {
+        return;
+    }
+    ivec3 d = simTileDims();
+    ivec3 b = ivec3(t % d.x, (t / d.x) % d.y, t / (d.x * d.y));
+    int r = pc.a.y;
+    bool hit = pc.a.z != 0;
+    for (int z = max(b.z - r, 0); z <= min(b.z + r, d.z - 1) && !hit; z++) {
+        for (int y = max(b.y - r, 0); y <= min(b.y + r, d.y - 1) && !hit; y++) {
+            for (int x = max(b.x - r, 0); x <= min(b.x + r, d.x - 1) && !hit; x++) {
+                hit = marks[x + d.x * (y + d.y * z)] != 0u;
+            }
+        }
+    }
+    if (hit) {
+        uint k = atomicAdd(simTiles[0], 1u);
+        simTiles[SIM_TILE_LIST + k] = uint(t);
+    } else if (state[t] != 0u) {
+        uint k = atomicAdd(simTiles[1], 1u);
+        simTiles[SIM_TILE_LIST + uint(maxTiles) + k] = uint(t);
+    }
+    state[t] = hit ? 1u : 0u;
+}

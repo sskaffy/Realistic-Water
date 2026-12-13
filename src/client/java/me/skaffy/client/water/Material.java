@@ -19,13 +19,32 @@ public enum Material {
 	FLAME,
 	SOUL_FLAME,
 	SPARK,
-	CUSTOM;
+	CUSTOM,
+	CUSTOM_POWDER,
+	CUSTOM_GAS;
 
 	static final float CUSTOM_BASE_ID = 10.0F;
 
+	static Material custom(int slot) {
+		me.skaffy.liquid.CustomLiquid liquid = me.skaffy.liquid.CustomLiquids.client(slot);
+		if (liquid == null) {
+			return CUSTOM;
+		}
+		return switch (liquid.form()) {
+			case POWDER -> CUSTOM_POWDER;
+			case GAS -> CUSTOM_GAS;
+			default -> CUSTOM;
+		};
+	}
+
+	boolean isCustom() {
+		return this == CUSTOM || this == CUSTOM_POWDER || this == CUSTOM_GAS;
+	}
+
 	float shaderId() {
 		return switch (this) {
-			case SAND, GRAVEL -> 1.0F;
+			case SAND, GRAVEL, CUSTOM_POWDER -> 1.0F;
+			case CUSTOM_GAS -> 5.0F;
 			case LAVA -> 2.0F;
 			case SLIME -> 3.0F;
 			case LEAVES -> 4.0F;
@@ -40,7 +59,7 @@ public enum Material {
 	}
 
 	boolean isGranular() {
-		return this == SAND || this == GRAVEL;
+		return this == SAND || this == GRAVEL || this == CUSTOM_POWDER;
 	}
 
 	boolean isFluidSim() {
@@ -52,7 +71,7 @@ public enum Material {
 	}
 
 	boolean isGas() {
-		return this == STEAM || this == SMOKE || this == FLAME || this == SOUL_FLAME || this == SPARK;
+		return this == STEAM || this == SMOKE || this == FLAME || this == SOUL_FLAME || this == SPARK || this == CUSTOM_GAS;
 	}
 
 	boolean isFireGas() {
@@ -113,6 +132,8 @@ public enum Material {
 			case SOUL_FLAME -> "soul flame";
 			case SPARK -> "spark";
 			case CUSTOM -> "custom liquid";
+			case CUSTOM_POWDER -> "custom powder";
+			case CUSTOM_GAS -> "custom gas";
 			default -> "water";
 		};
 	}

@@ -1,0 +1,27 @@
+#version 450
+
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer Src { float src[]; };
+layout(std430, binding = 3) readonly buffer SrcHi { float srcHi[]; };
+#define SRC_AT(i) (uint(i) < SPLIT_FINE ? src[uint(i)] : srcHi[uint(i) - SPLIT_FINE])
+layout(std430, binding = 2) writeonly buffer Dst { float dst[]; };
+layout(std430, binding = 4) writeonly buffer DstHi { float dstHi[]; };
+#define DST_SET(i, v) { uint s_dst = uint(i); if (s_dst < SPLIT_FINE) { dst[s_dst] = (v); } else { dstHi[s_dst - SPLIT_FINE] = (v); } }
+layout(std430, binding = 5) readonly buffer WideMask { uint wideMask[]; };
+#include "fine_mask.glsl"
+layout(push_constant) uniform PC { ivec4 a; } pc;
+
+void main() {
+    int t = int(GID_U);
+    if (t >= G.fineBoxMin.w) {
+        return;
+    }
+    ivec3 bd = G.fineBoxMax.xyz - G.fineBoxMin.xyz;
+    ivec3 p = G.fineBoxMin.xyz + ivec3(t % bd.x, (t / bd.x) % bd.y, t / (bd.x * bd.y));
+    if (pc.a.x != 0 && outsideWideMask(p)) {
+        return;
+    }
+    int i = fineIndex(p);
+    DST_SET(i, SRC_AT(i));
+}

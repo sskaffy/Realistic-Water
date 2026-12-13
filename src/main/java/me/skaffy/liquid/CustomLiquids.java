@@ -34,8 +34,24 @@ public final class CustomLiquids extends SavedData {
 		}
 	}
 
+	private static volatile @Nullable CustomLiquids lastServer;
+
 	public static CustomLiquids of(MinecraftServer server) {
-		return server.overworld().getDataStorage().computeIfAbsent(TYPE);
+		CustomLiquids data = server.overworld().getDataStorage().computeIfAbsent(TYPE);
+		lastServer = data;
+		return data;
+	}
+
+	public static void forgetServer() {
+		lastServer = null;
+	}
+
+	public static @Nullable CustomLiquid any(int slot) {
+		if (slot < 0 || slot >= CustomLiquid.MAX_SLOTS) {
+			return null;
+		}
+		CustomLiquids server = lastServer;
+		return server != null ? server.slots[slot] : client[slot];
 	}
 
 	public static @Nullable CustomLiquid get(Level level, int slot) {
