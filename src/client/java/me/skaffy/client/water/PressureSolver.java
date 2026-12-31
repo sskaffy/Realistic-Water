@@ -534,6 +534,9 @@ final class PressureSolver implements AutoCloseable {
 			this.mgFlags, this.mgB, this.mgX, this.mgXAlt, this.zAlt, this.r, this.z, this.p, this.q, this.partials, this.scalars,
 			this.tileFlags, this.tileList
 		}) {
+			if (c == null) {
+				continue;
+			}
 			try {
 				c.close();
 			} catch (Exception ignored) {

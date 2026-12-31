@@ -42,15 +42,32 @@ final class IceCrystalRenderer implements AutoCloseable {
 		int capacity = Math.max(r.fluidCapacity, 1024);
 		VkBuf buf = this.buffers.get(r);
 		Integer have = this.capacities.get(r);
-		if (buf == null || have == null || have < capacity) {
+		if (buf == null || have == null || have < capacity || have > capacity * 2) {
+			VkBuf fresh = VkBuf.deviceCold(capacity * CRYSTAL_BYTES, 0);
 			if (buf != null) {
 				Vk.destroyLater(buf);
 			}
-			buf = VkBuf.deviceCold(capacity * CRYSTAL_BYTES, 0);
-			this.buffers.put(r, buf);
+			this.buffers.put(r, fresh);
 			this.capacities.put(r, capacity);
+			return fresh;
 		}
 		return buf;
+	}
+
+	void remove(WaterRegion r) {
+		VkBuf buf = this.buffers.remove(r);
+		this.capacities.remove(r);
+		if (buf != null) {
+			Vk.destroyLater(buf);
+		}
+	}
+
+	void clear() {
+		for (VkBuf buf : this.buffers.values()) {
+			Vk.destroyLater(buf);
+		}
+		this.buffers.clear();
+		this.capacities.clear();
 	}
 
 	void record(VkCommandBuffer cb, List<WaterRenderer.Body> bodies, int width, int height, int colorFormat, long mainColorView, long mainDepthView,

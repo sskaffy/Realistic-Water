@@ -264,23 +264,32 @@ public final class WaterRegion implements AutoCloseable {
 			return false;
 		}
 		long parts = (long) this.fluidCapacity * 96L;
-		if (this.flowParts == null || this.flowParts.size < parts) {
+		if (this.flowParts == null || this.flowParts.size < parts || this.flowParts.size > parts * 2L) {
+			VkBuf fresh = VkBuf.device(parts, 0);
 			if (this.flowParts != null) {
 				Vk.destroyLater(this.flowParts);
 			}
-			this.flowParts = VkBuf.device(parts, 0);
+			this.flowParts = fresh;
 		}
 		if (this.flowArgs == null) {
 			this.flowArgs = VkBuf.device(16L, VkBuf.INDIRECT);
 		}
 		long cols = Math.max((long) (b[3] - b[0]) * (b[5] - b[2]) * 32L, 4096L);
 		if (this.flowColumns == null || this.flowColumns.size < cols) {
+			VkBuf freshCols = VkBuf.device(cols * 2L, 0);
+			VkBuf freshRaw;
+			try {
+				freshRaw = VkBuf.device(cols * 2L, 0);
+			} catch (RuntimeException e) {
+				releaseTemporary(freshCols);
+				throw e;
+			}
 			if (this.flowColumns != null) {
 				Vk.destroyLater(this.flowColumns);
 				Vk.destroyLater(this.flowColumnsRaw);
 			}
-			this.flowColumns = VkBuf.device(cols * 2L, 0);
-			this.flowColumnsRaw = VkBuf.device(cols * 2L, 0);
+			this.flowColumns = freshCols;
+			this.flowColumnsRaw = freshRaw;
 			this.flowHistoryBox = null;
 		}
 		return true;
@@ -944,9 +953,9 @@ public final class WaterRegion implements AutoCloseable {
 		int @Nullable [] oldWindow = this.hasWindow ? new int[]{this.ox, this.oy, this.oz, this.sx, this.sy, this.sz} : null;
 		byte[] oldMirror = this.solidMirror;
 		boolean sizeLimit = false;
-		if (WaterReplay.get().driving() && this.hasWindow) {
+		if (this.hasWindow) {
 			this.releaseGrid();
-			Vk.flushDeferredNow();
+			Vk.reclaimUnusedDeferred();
 		}
 		while (true) {
 			this.setWindow(this.windowFor(boxWorld, mode));
@@ -955,9 +964,13 @@ public final class WaterRegion implements AutoCloseable {
 				this.allocateGrid(sub);
 				break;
 			} catch (VkOutOfMemory | OutOfMemoryError e) {
-				this.releaseGrid();
-				if (WaterReplay.get().driving()) {
-					Vk.flushDeferredNow();
+				if (Vk.isRecording()) {
+					this.releaseGrid();
+					if (WaterReplay.get().driving()) {
+						Vk.flushDeferredNow();
+					}
+				} else {
+					this.releaseGridNow();
 				}
 				failure = e.getMessage();
 				sizeLimit = e instanceof VkOutOfMemory oom && oom.tooLarge;
@@ -1230,16 +1243,17 @@ public final class WaterRegion implements AutoCloseable {
 			this.accum != null ? this.accum.split : whole, me.skaffy.client.vk.SplitBuf.perPart(PARTICLE_BYTES)};
 	}
 
-	private void releaseGrid() {
-		for (AutoCloseable c : new AutoCloseable[]{
-			this.accum, this.vel, this.velOld, this.valid0, this.valid1, this.cellCount, this.cellDens, this.cellFlags, this.staticSolid,
-			this.pressure, this.divergence, this.potential, this.cellHeat, this.wwCount[0], this.wwCount[1], this.mpmGrid, this.solver, this.mesher,
-			this.curl, this.lips, this.simTileMarks, this.simTileState, this.simTileList, this.octree
-		}) {
-			if (c != null) {
-				Vk.destroyLater(c);
-			}
-		}
+	private AutoCloseable[] gridResources() {
+		return new AutoCloseable[]{
+			this.valid0, this.valid1, this.curl, this.solver, this.octree,
+			this.accum, this.vel, this.velOld, this.cellCount, this.cellDens, this.cellFlags, this.staticSolid,
+			this.pressure, this.divergence, this.potential, this.cellHeat, this.wwCount[0], this.wwCount[1], this.mpmGrid, this.mesher,
+			this.lips, this.simTileMarks, this.simTileState, this.simTileList,
+			this.rainMap, this.occBuffer, this.fillBuffer, this.flowColumns, this.flowColumnsRaw
+		};
+	}
+
+	private void clearGridFields() {
 		this.octree = null;
 		this.curl = null;
 		this.lips = null;
@@ -1254,8 +1268,41 @@ public final class WaterRegion implements AutoCloseable {
 		this.mesher = null;
 		this.scratch = null;
 		this.solverMark = null;
+		this.rainMap = null;
+		this.occBuffer = null;
+		this.fillBuffer = null;
+		this.flowColumns = this.flowColumnsRaw = null;
+		this.flowHistoryBox = null;
+	}
+
+	private void releaseGrid() {
+		for (AutoCloseable c : this.gridResources()) {
+			if (c != null) {
+				Vk.destroyLater(c);
+			}
+		}
+		this.clearGridFields();
 		if (this.sparse != null) {
 			Vk.destroyLater(this.sparse::close);
+			this.sparse = null;
+		}
+	}
+
+	private void releaseGridNow() {
+		for (AutoCloseable c : this.gridResources()) {
+			if (c != null) {
+				try {
+					c.close();
+				} catch (Exception ignored) {
+				}
+			}
+		}
+		this.clearGridFields();
+		if (this.sparse != null) {
+			try {
+				this.sparse.close();
+			} catch (Exception ignored) {
+			}
 			this.sparse = null;
 		}
 	}
@@ -1399,10 +1446,13 @@ public final class WaterRegion implements AutoCloseable {
 	private void uploadSolids(VkCommandBuffer cb) {
 		if (this.solidsFullUpload) {
 			VkBuf staging = VkBuf.upload(this.numCells * 4L, 0);
-			putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, 0, this.numCells);
-			staging.flush(0, this.numCells * 4L);
-			staging.copyTo(cb, this.staticSolid, 0, 0, this.numCells * 4L);
-			Vk.destroyLater(staging);
+			try {
+				putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, 0, this.numCells);
+				staging.flush(0, this.numCells * 4L);
+				staging.copyTo(cb, this.staticSolid, 0, 0, this.numCells * 4L);
+			} finally {
+				Vk.destroyLater(staging);
+			}
 			this.solidRangeLo = Integer.MAX_VALUE;
 			this.solidRangeHi = Integer.MIN_VALUE;
 		}
@@ -1410,10 +1460,13 @@ public final class WaterRegion implements AutoCloseable {
 			int lo = this.solidRangeLo;
 			int n = this.solidRangeHi - lo;
 			VkBuf staging = VkBuf.upload(n * 4L, 0);
-			putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, lo, n);
-			staging.flush(0, n * 4L);
-			staging.copyTo(cb, this.staticSolid, 0, lo * 4L, n * 4L);
-			Vk.destroyLater(staging);
+			try {
+				putSolids(staging.mapped().asIntBuffer(), 0, this.solidMirror, lo, n);
+				staging.flush(0, n * 4L);
+				staging.copyTo(cb, this.staticSolid, 0, lo * 4L, n * 4L);
+			} finally {
+				Vk.destroyLater(staging);
+			}
 			this.solidRangeLo = Integer.MAX_VALUE;
 			this.solidRangeHi = Integer.MIN_VALUE;
 		}
@@ -1421,41 +1474,60 @@ public final class WaterRegion implements AutoCloseable {
 			int r = this.res;
 			int rows = this.solidPatches.size() * r * r;
 			VkBuf staging = VkBuf.upload((long) rows * r * 4L, 0);
-			ByteBuffer mapped = staging.mapped();
-			VkBufferCopy.Buffer regions = VkBufferCopy.malloc(rows);
 			try {
-				int row = 0;
-				for (int[] p : this.solidPatches) {
-					for (int k = 0; k < r; k++) {
-						for (int j = 0; j < r; j++) {
-							int cell = p[0] * r + this.nx * ((p[1] * r + j) + this.ny * (p[2] * r + k));
-							long src = (long) row * r * 4L;
-							for (int c = 0; c < r; c++) {
-								mapped.putInt((int) src + c * 4, this.solidMirror[cell + c]);
+				ByteBuffer mapped = staging.mapped();
+				VkBufferCopy.Buffer regions = VkBufferCopy.malloc(rows);
+				try {
+					int row = 0;
+					for (int[] p : this.solidPatches) {
+						for (int k = 0; k < r; k++) {
+							for (int j = 0; j < r; j++) {
+								int cell = p[0] * r + this.nx * ((p[1] * r + j) + this.ny * (p[2] * r + k));
+								long src = (long) row * r * 4L;
+								for (int c = 0; c < r; c++) {
+									mapped.putInt((int) src + c * 4, this.solidMirror[cell + c]);
+								}
+								regions.get(row).srcOffset(src).dstOffset(cell * 4L).size(r * 4L);
+								row++;
 							}
-							regions.get(row).srcOffset(src).dstOffset(cell * 4L).size(r * 4L);
-							row++;
 						}
 					}
-				}
-				staging.flush(0, (long) rows * r * 4L);
-				if (this.staticSolid instanceof me.skaffy.client.vk.SparseBuf) {
-					for (int k = 0; k < rows; k++) {
-						VkBufferCopy c = regions.get(k);
-						staging.copyTo(cb, this.staticSolid, c.srcOffset(), c.dstOffset(), c.size());
+					staging.flush(0, (long) rows * r * 4L);
+					if (this.staticSolid instanceof me.skaffy.client.vk.SparseBuf) {
+						for (int k = 0; k < rows; k++) {
+							VkBufferCopy c = regions.get(k);
+							staging.copyTo(cb, this.staticSolid, c.srcOffset(), c.dstOffset(), c.size());
+						}
+					} else {
+						VK10.vkCmdCopyBuffer(cb, staging.handle, this.staticSolid.handle, regions);
 					}
-				} else {
-					VK10.vkCmdCopyBuffer(cb, staging.handle, this.staticSolid.handle, regions);
+				} finally {
+					regions.free();
 				}
 			} finally {
-				regions.free();
+				Vk.destroyLater(staging);
 			}
-			Vk.destroyLater(staging);
 		}
 		this.solidsFullUpload = false;
 		this.solidPatches.clear();
 	}
 
+
+	private static void releaseTemporary(AutoCloseable... resources) {
+		for (AutoCloseable c : resources) {
+			if (c == null) {
+				continue;
+			}
+			if (Vk.isRecording()) {
+				Vk.destroyLater(c);
+			} else {
+				try {
+					c.close();
+				} catch (Exception ignored) {
+				}
+			}
+		}
+	}
 
 	private static me.skaffy.client.vk.SplitBuf[] grow(VkCommandBuffer cb, me.skaffy.client.vk.SplitBuf[] old, int current, long keep, int next) {
 		me.skaffy.client.vk.SplitBuf a = me.skaffy.client.vk.SplitBuf.device(next, PARTICLE_BYTES);
@@ -1463,19 +1535,11 @@ public final class WaterRegion implements AutoCloseable {
 		try {
 			b = me.skaffy.client.vk.SplitBuf.device(next, PARTICLE_BYTES);
 		} catch (RuntimeException e) {
-			a.close();
+			releaseTemporary(a);
 			throw e;
 		}
 		me.skaffy.client.vk.SplitBuf[] fresh = {a, b};
 		old[current].copyPrefixTo(cb, fresh[current], keep);
-		Vk.destroyLater(old[0]);
-		Vk.destroyLater(old[1]);
-		return fresh;
-	}
-
-	private static VkBuf[] grow(VkCommandBuffer cb, VkBuf[] old, int current, long oldBytes, long newBytes) {
-		VkBuf[] fresh = {VkBuf.device(newBytes, 0), VkBuf.device(newBytes, 0)};
-		old[current].copyTo(cb, fresh[current], 0, 0, oldBytes);
 		Vk.destroyLater(old[0]);
 		Vk.destroyLater(old[1]);
 		return fresh;
@@ -1491,60 +1555,126 @@ public final class WaterRegion implements AutoCloseable {
 			incoming += other.lastFluidCount + other.emittedSinceReadback;
 			incomingWhitewater += other.lastWhitewaterCount;
 		}
-		this.ensureCapacity(cb, incoming, numSources, incomingWhitewater);
+		this.ensureCapacity(cb, incoming, numSources, incomingWhitewater, true);
 	}
 
 	private static final int BIG_PARTICLE_AREA = 4_000_000;
+	private static final int CAPACITY_SHRINK_FRAMES = 240;
+	private int fluidUnderusedFrames;
+	private int wwUnderusedFrames;
 
-	private void ensureCapacity(VkCommandBuffer cb, int incoming, int numSources, int incomingWhitewater) {
+	private void resizeParticles(VkCommandBuffer cb, int next) {
+		long keep = Math.min(this.fluidCapacity, next);
+		me.skaffy.client.vk.SplitBuf p0 = me.skaffy.client.vk.SplitBuf.device(next, PARTICLE_BYTES);
+		me.skaffy.client.vk.SplitBuf p1 = null;
+		VkBuf m0 = null;
+		VkBuf m1 = null;
+		VkBuf aux = null;
+		try {
+			p1 = me.skaffy.client.vk.SplitBuf.device(next, PARTICLE_BYTES);
+			if (this.material.isGranular()) {
+				m0 = VkBuf.device((long) next * MPM_STATE_BYTES, 0);
+				m1 = VkBuf.device((long) next * MPM_STATE_BYTES, 0);
+				aux = VkBuf.device((long) next * SURFACE_PARTICLE_BYTES, 0);
+			} else if (this.material.isLeaves()) {
+				aux = VkBuf.device((long) next * 4L, 0);
+			} else if (!this.material.isGas()) {
+				aux = VkBuf.device((long) next * 4L, 0);
+			}
+		} catch (RuntimeException e) {
+			releaseTemporary(p0, p1, m0, m1, aux);
+			throw e;
+		}
+		me.skaffy.client.vk.SplitBuf[] freshParticles = {p0, p1};
+		this.particles[this.cur].copyPrefixTo(cb, freshParticles[this.cur], keep);
+		Vk.destroyLater(this.particles[0]);
+		Vk.destroyLater(this.particles[1]);
+		this.particles = freshParticles;
+		if (this.material.isGranular()) {
+			this.mpmState[this.cur].copyTo(cb, this.cur == 0 ? m0 : m1, 0, 0, keep * MPM_STATE_BYTES);
+			Vk.destroyLater(this.mpmState[0]);
+			Vk.destroyLater(this.mpmState[1]);
+			this.mpmState[0] = m0;
+			this.mpmState[1] = m1;
+			Vk.destroyLater(this.surfaceParticles);
+			this.surfaceParticles = aux;
+		} else if (this.material.isLeaves()) {
+			Vk.destroyLater(this.leafRank);
+			this.leafRank = aux;
+		} else if (!this.material.isGas()) {
+			Vk.destroyLater(this.dropletIds);
+			this.dropletIds = aux;
+		}
+		this.fluidCapacity = next;
+	}
+
+	private void ensureCapacity(VkCommandBuffer cb, int incoming, int numSources, int incomingWhitewater, boolean allowShrink) {
 		long estimate = (long) this.lastFluidCount + this.emittedSinceReadback + incoming
 			+ (long) numSources * this.res * this.res * this.res * this.particlesPerCell() * 8L;
 		int perPart = me.skaffy.client.vk.SplitBuf.perPart(PARTICLE_BYTES);
 		int capLimit = this.material.isFluidSim() ? 2 * perPart
 			: this.material.isGranular() ? (int) Math.min(perPart, Vk.maxBufferBytes() / MPM_STATE_BYTES) : perPart;
 		if (estimate > this.fluidCapacity * 0.8 && this.fluidCapacity >= capLimit) {
+			this.fluidUnderusedFrames = 0;
 			if (this.memoryWarning == null) {
 				this.memoryWarning = "Realistic Water: this " + this.material.label() + " area holds as many particles as it can on your graphics driver ("
 					+ capLimit / 1_000_000 + " million); more placed here won't appear. Lower the resolution or use separate pools.";
 				me.skaffy.RealisticWater.LOGGER.warn(this.memoryWarning);
 			}
 		} else if (estimate > this.fluidCapacity * 0.8) {
+			this.fluidUnderusedFrames = 0;
 			boolean big = this.fluidCapacity >= BIG_PARTICLE_AREA;
 			int next = WaterReplay.get().driving()
 				? (int) Math.min(capLimit, Math.max(this.fluidCapacity + this.fluidCapacity / 4L, estimate * 5 / 4))
 				: big ? (int) Math.min(capLimit, Math.max(this.fluidCapacity + this.fluidCapacity / 2L, estimate * 4 / 3))
 				: (int) Math.min(capLimit, Math.max(this.fluidCapacity * 2L, estimate * 3 / 2));
 			try {
-				this.particles = grow(cb, this.particles, this.cur, this.fluidCapacity, next);
+				this.resizeParticles(cb, next);
 			} catch (VkOutOfMemory e) {
 				int least = (int) Math.min(capLimit, Math.max(this.fluidCapacity + 1L, estimate + estimate / 8));
 				if (e.tooLarge || least >= next) {
 					throw e;
 				}
-				next = least;
-				this.particles = grow(cb, this.particles, this.cur, this.fluidCapacity, next);
+				this.resizeParticles(cb, least);
 			}
-			if (this.material.isGranular()) {
-				VkBuf[] grown = grow(cb, this.mpmState, this.cur, (long) this.fluidCapacity * MPM_STATE_BYTES, (long) next * MPM_STATE_BYTES);
-				this.mpmState[0] = grown[0];
-				this.mpmState[1] = grown[1];
-				Vk.destroyLater(this.surfaceParticles);
-				this.surfaceParticles = VkBuf.device((long) next * SURFACE_PARTICLE_BYTES, 0);
-			} else if (this.material.isLeaves()) {
-				Vk.destroyLater(this.leafRank);
-				this.leafRank = VkBuf.device((long) next * 4L, 0);
-			} else if (!this.material.isGas()) {
-				Vk.destroyLater(this.dropletIds);
-				this.dropletIds = VkBuf.device((long) next * 4L, 0);
+		} else if (allowShrink && this.initialized && this.fluidCapacity > INITIAL_PARTICLES
+			&& this.pending.isEmpty() && this.absorbQueue.isEmpty() && estimate < this.fluidCapacity / 4L) {
+			if (++this.fluidUnderusedFrames >= CAPACITY_SHRINK_FRAMES) {
+				int next = (int) Math.max(INITIAL_PARTICLES, Math.min(this.fluidCapacity / 2L, Math.max(estimate * 2L, (long) this.lastFluidCount * 2L)));
+				this.fluidUnderusedFrames = 0;
+				if (next <= this.fluidCapacity * 3 / 4) {
+					try {
+						this.resizeParticles(cb, next);
+					} catch (VkOutOfMemory ignored) {
+					}
+				}
 			}
-			this.fluidCapacity = next;
+		} else if (allowShrink) {
+			this.fluidUnderusedFrames = 0;
 		}
-		if (this.lastWhitewaterCount + incomingWhitewater > this.wwCapacity * 0.8) {
+		long wwEstimate = (long) this.lastWhitewaterCount + incomingWhitewater;
+		if (wwEstimate > this.wwCapacity * 0.8) {
+			this.wwUnderusedFrames = 0;
 			int next = (int) Math.min(me.skaffy.client.vk.SplitBuf.perPart(PARTICLE_BYTES), this.wwCapacity * 2L);
 			if (next > this.wwCapacity) {
 				this.whitewater = grow(cb, this.whitewater, this.wwCur, this.wwCapacity, next);
 				this.wwCapacity = next;
 			}
+		} else if (allowShrink && this.initialized && this.wwCapacity > INITIAL_WHITEWATER
+			&& this.absorbQueue.isEmpty() && wwEstimate < this.wwCapacity / 4L) {
+			if (++this.wwUnderusedFrames >= CAPACITY_SHRINK_FRAMES) {
+				int next = (int) Math.max(INITIAL_WHITEWATER, Math.min(this.wwCapacity / 2L, Math.max(wwEstimate * 2L, 1L)));
+				this.wwUnderusedFrames = 0;
+				if (next <= this.wwCapacity * 3 / 4) {
+					try {
+						this.whitewater = grow(cb, this.whitewater, this.wwCur, next, next);
+						this.wwCapacity = next;
+					} catch (VkOutOfMemory ignored) {
+					}
+				}
+			}
+		} else if (allowShrink) {
+			this.wwUnderusedFrames = 0;
 		}
 	}
 
@@ -1652,13 +1782,14 @@ public final class WaterRegion implements AutoCloseable {
 				}
 				fresh[i] = this.lightAt(level, pos.set(this.ox + x, this.oy + y, this.oz + z));
 			}
+			VkBuf freshLight = VkBuf.upload(Math.max(count, 1) * 4L, VkBuf.STORAGE);
 			this.lightMirror = fresh;
 			this.lightWindow = window;
 			this.lightCursor = 0;
 			if (this.light != null) {
 				Vk.destroyLater(this.light);
 			}
-			this.light = VkBuf.upload(Math.max(count, 1) * 4L, VkBuf.STORAGE);
+			this.light = freshLight;
 			this.light.mapped().asIntBuffer().put(0, fresh);
 			this.light.flush(0, count * 4L);
 			return;
@@ -1909,6 +2040,15 @@ public final class WaterRegion implements AutoCloseable {
 		this.absorbQueue.add(other);
 	}
 
+	List<WaterRegion> cancelAbsorbs() {
+		if (this.absorbQueue.isEmpty()) {
+			return List.of();
+		}
+		List<WaterRegion> out = new ArrayList<>(this.absorbQueue);
+		this.absorbQueue.clear();
+		return out;
+	}
+
 	private final List<WaterRegion> absorbQueue = new ArrayList<>();
 
 	void recordSparseWarmup(VkCommandBuffer cb, Desc ubo) {
@@ -2000,7 +2140,7 @@ public final class WaterRegion implements AutoCloseable {
 			incoming += other.lastFluidCount + other.emittedSinceReadback;
 			incomingWhitewater += other.lastWhitewaterCount;
 		}
-		this.ensureCapacity(cb, incoming, numSources, incomingWhitewater);
+		this.ensureCapacity(cb, incoming, numSources, incomingWhitewater, false);
 		Vk.barrier(cb);
 		for (WaterRegion other : this.absorbQueue) {
 			this.absorb(cb, ubo, other);
@@ -2174,10 +2314,11 @@ public final class WaterRegion implements AutoCloseable {
 			return;
 		}
 		if (this.occBuffer == null || this.occBuffer.size < n * 4) {
+			VkBuf freshOcc = VkBuf.device(n * 4 * 2, 0);
 			if (this.occBuffer != null) {
 				Vk.destroyLater(this.occBuffer);
 			}
-			this.occBuffer = VkBuf.device(n * 4 * 2, 0);
+			this.occBuffer = freshOcc;
 		}
 		VkBuf rb = this.shadowBuffer(slot, n * 4);
 		ComputeProgram occ = programs()[this.material.isLeaves() ? 33 : 32];
@@ -2229,10 +2370,11 @@ public final class WaterRegion implements AutoCloseable {
 		long size = 16L + n * PARTICLE_BYTES;
 		VkBuf rb = this.foamReadback[slot];
 		if (rb == null || rb.size < size) {
+			VkBuf freshRb = VkBuf.readback(size + size / 2);
 			if (rb != null) {
 				Vk.destroyLater(rb);
 			}
-			rb = VkBuf.readback(size + size / 2);
+			rb = freshRb;
 			this.foamReadback[slot] = rb;
 		}
 		Vk.barrier(cb);
@@ -2273,10 +2415,11 @@ public final class WaterRegion implements AutoCloseable {
 	private VkBuf shadowBuffer(int slot, long size) {
 		VkBuf rb = this.shadowReadback[slot];
 		if (rb == null || rb.size < size) {
+			VkBuf freshRb = VkBuf.readback(size + size / 2);
 			if (rb != null) {
 				Vk.destroyLater(rb);
 			}
-			rb = VkBuf.readback(size + size / 2);
+			rb = freshRb;
 			this.shadowReadback[slot] = rb;
 		}
 		return rb;
@@ -2297,10 +2440,11 @@ public final class WaterRegion implements AutoCloseable {
 		long size = 16L + (verts + (long) quads) * 16L;
 		VkBuf rb = this.meshReadback[slot];
 		if (rb == null || rb.size < size) {
+			VkBuf freshRb = VkBuf.readback(size + size / 2);
 			if (rb != null) {
 				Vk.destroyLater(rb);
 			}
-			rb = VkBuf.readback(size + size / 2);
+			rb = freshRb;
 			this.meshReadback[slot] = rb;
 		}
 		this.mesher.meshCounters.copyTo(cb, rb, 0, 0, 16);
@@ -2344,10 +2488,11 @@ public final class WaterRegion implements AutoCloseable {
 	private void recordRainKicks(VkCommandBuffer cb, Desc ubo, RainSystem.Kicks kicks) {
 		long columns = (long) this.nx * this.nz;
 		if (this.rainMap == null || this.rainMap.size < columns * 8L) {
+			VkBuf freshRain = VkBuf.device(columns * 8L, 0);
 			if (this.rainMap != null) {
 				Vk.destroyLater(this.rainMap);
 			}
-			this.rainMap = VkBuf.device(columns * 8L, 0);
+			this.rainMap = freshRain;
 		}
 		this.rainMap.fill(cb, 0, columns * 8L, 0);
 		Vk.barrier(cb);
@@ -2403,16 +2548,18 @@ public final class WaterRegion implements AutoCloseable {
 			return;
 		}
 		if (this.fillBuffer == null || this.fillBuffer.size < n * 4) {
+			VkBuf freshFill = VkBuf.device(n * 4 * 2, 0);
 			if (this.fillBuffer != null) {
 				Vk.destroyLater(this.fillBuffer);
 			}
-			this.fillBuffer = VkBuf.device(n * 4 * 2, 0);
+			this.fillBuffer = freshFill;
 		}
 		if (this.fillReadback[slot] == null || this.fillReadback[slot].size < n * 4) {
+			VkBuf freshRb = VkBuf.readback(n * 4 * 2);
 			if (this.fillReadback[slot] != null) {
 				Vk.destroyLater(this.fillReadback[slot]);
 			}
-			this.fillReadback[slot] = VkBuf.readback(n * 4 * 2);
+			this.fillReadback[slot] = freshRb;
 		}
 		Vk.barrier(cb);
 		if (this.material.isLeaves()) {
@@ -2694,12 +2841,20 @@ public final class WaterRegion implements AutoCloseable {
 		}
 		long bytes = (long) w * d * 4L;
 		if (this.seaHeights == null || this.seaHeights.size < bytes) {
+			VkBuf freshH = VkBuf.device(bytes, 0);
+			VkBuf freshRaw;
+			try {
+				freshRaw = VkBuf.device(bytes, 0);
+			} catch (RuntimeException e) {
+				releaseTemporary(freshH);
+				throw e;
+			}
 			if (this.seaHeights != null) {
 				Vk.destroyLater(this.seaHeights);
 				Vk.destroyLater(this.seaHeightsRaw);
 			}
-			this.seaHeights = VkBuf.device(bytes, 0);
-			this.seaHeightsRaw = VkBuf.device(bytes, 0);
+			this.seaHeights = freshH;
+			this.seaHeightsRaw = freshRaw;
 		}
 		this.seaW = w;
 		this.seaD = d;
@@ -2722,10 +2877,11 @@ public final class WaterRegion implements AutoCloseable {
 		if (OceanMode.packDrawsSea()) {
 			int slot = Vk.ringSlot();
 			if (this.seaReadback[slot] == null || this.seaReadback[slot].size < bytes) {
+				VkBuf freshRb = VkBuf.readback(bytes);
 				if (this.seaReadback[slot] != null) {
 					Vk.destroyLater(this.seaReadback[slot]);
 				}
-				this.seaReadback[slot] = VkBuf.readback(bytes);
+				this.seaReadback[slot] = freshRb;
 			}
 			this.seaHeights.copyTo(cb, this.seaReadback[slot], 0, 0, bytes);
 			this.seaReadMeta[slot] = new int[]{z.x0, z.z0, w, d};
@@ -2746,10 +2902,11 @@ public final class WaterRegion implements AutoCloseable {
 		int slot = Vk.ringSlot();
 		VkBuf b = this.seaColumns[slot];
 		if (b == null || b.size < bytes) {
+			VkBuf freshCols = VkBuf.upload(Math.max(bytes * 2L, 4096L), VkBuf.STORAGE);
 			if (b != null) {
 				Vk.destroyLater(b);
 			}
-			b = VkBuf.upload(Math.max(bytes * 2L, 4096L), VkBuf.STORAGE);
+			b = freshCols;
 			this.seaColumns[slot] = b;
 		}
 		java.nio.ByteBuffer m = b.mapped();

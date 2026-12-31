@@ -111,12 +111,25 @@ public class VkBuf implements AutoCloseable {
 		long bytes = align(size);
 		int flags = usage | STORAGE | SRC | DST;
 		int bits = Vk.allowedTypeBits(bytes);
+		if (bits != ~0 && !Vk.isRecording() && Vk.hasReclaimableDeferred()) {
+			Vk.reclaimUnusedDeferred();
+			bits = Vk.allowedTypeBits(bytes);
+		}
 		if (Vk.vramOnly) {
 			if (bits != ~0) {
 				Vk.logHeaps("fast mode: VRAM is full, not putting a " + bytes / (1024L * 1024L) + " MiB GPU buffer in system RAM");
 				throw new VkOutOfMemory("VRAM is full (replay fast mode keeps the water out of system RAM)");
 			}
-			VkBuf buf = new VkBuf(bytes, flags, Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, Vk.vramTypeBits());
+			VkBuf buf;
+			try {
+				buf = new VkBuf(bytes, flags, Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, Vk.vramTypeBits());
+			} catch (VkOutOfMemory e) {
+				if (e.tooLarge || Vk.isRecording() || !Vk.hasReclaimableDeferred()) {
+					throw e;
+				}
+				Vk.reclaimUnusedDeferred();
+				buf = new VkBuf(bytes, flags, Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, Vk.vramTypeBits());
+			}
 			Vk.queueZero(buf);
 			return buf;
 		}
@@ -131,7 +144,20 @@ public class VkBuf implements AutoCloseable {
 			if (e.tooLarge) {
 				throw e;
 			}
-			buf = inSystemRam(bytes, flags, e);
+			if (!Vk.isRecording() && Vk.hasReclaimableDeferred()) {
+				Vk.reclaimUnusedDeferred();
+				bits = Vk.allowedTypeBits(bytes);
+				try {
+					buf = new VkBuf(bytes, flags, Vma.VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, bits);
+				} catch (VkOutOfMemory again) {
+					if (again.tooLarge) {
+						throw again;
+					}
+					buf = inSystemRam(bytes, flags, again);
+				}
+			} else {
+				buf = inSystemRam(bytes, flags, e);
+			}
 		}
 		Vk.queueZero(buf);
 		return buf;
@@ -173,6 +199,17 @@ public class VkBuf implements AutoCloseable {
 				throw e;
 			}
 			VkOutOfMemory last = e;
+			if (!Vk.isRecording() && Vk.hasReclaimableDeferred()) {
+				Vk.reclaimUnusedDeferred();
+				try {
+					return new VkBuf(bytes, usage, Vma.VMA_MEMORY_USAGE_AUTO_PREFER_HOST, flags);
+				} catch (VkOutOfMemory again) {
+					if (again.tooLarge) {
+						throw again;
+					}
+					last = again;
+				}
+			}
 			for (int type : Vk.systemTypes()) {
 				try {
 					return new VkBuf(bytes, usage, Vma.VMA_MEMORY_USAGE_UNKNOWN, flags | Vma.VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT, 1 << type);
