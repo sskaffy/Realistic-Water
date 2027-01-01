@@ -390,11 +390,12 @@ final class SurfaceMesher implements AutoCloseable {
 		int insideDepth, @Nullable SplitBuf sortInto, int sortCounter) {
 		SplitBuf target = sortInto;
 		if (target == null) {
-			if (this.sorted == null || this.sorted.count < particles.count) {
+			if (this.sorted == null || this.sorted.count < particles.count || this.sorted.count > particles.count * 2L) {
+				SplitBuf fresh = SplitBuf.device(particles.count, WaterRegion.PARTICLE_BYTES);
 				if (this.sorted != null) {
 					Vk.destroyLater(this.sorted);
 				}
-				this.sorted = SplitBuf.device(particles.count, WaterRegion.PARTICLE_BYTES);
+				this.sorted = fresh;
 			}
 			target = this.sorted;
 		}

@@ -484,6 +484,9 @@ BlockState state) {
 	void removeOceanRegion(WaterRegion r) {
 		this.regions.remove(r);
 		this.latestFills.remove(r);
+		if (this.crystalRenderer != null) {
+			this.crystalRenderer.remove(r);
+		}
 		r.close();
 	}
 
@@ -1026,6 +1029,10 @@ double x, double y, double z, float eighths) {
 		for (WaterRegion r : List.copyOf(this.regions)) {
 			if (r.material == material && r.ocean == null) {
 				this.regions.remove(r);
+				this.latestFills.remove(r);
+				if (this.crystalRenderer != null) {
+					this.crystalRenderer.remove(r);
+				}
 				r.close();
 			}
 		}
@@ -1044,6 +1051,10 @@ double x, double y, double z, float eighths) {
 		for (WaterRegion r : List.copyOf(this.regions)) {
 			if (r.ocean == null && (customOnly ? r.material.isCustom() : isLiquid(r.material))) {
 				this.regions.remove(r);
+				this.latestFills.remove(r);
+				if (this.crystalRenderer != null) {
+					this.crystalRenderer.remove(r);
+				}
 				r.close();
 			}
 		}
@@ -1067,7 +1078,7 @@ double x, double y, double z, float eighths) {
 		int z = BlockPos.getZ(key);
 		int[] reach = {x - r, y - r, z - r, x + r + 1, y + r + 1, z + r + 1};
 		for (WaterRegion region : this.regions) {
-			if (region.ocean != null || !isLiquid(region.material) || !region.hasWindow) {
+			if (region.ocean != null || !isLiquid(region.material) || !region.hasGrid()) {
 				continue;
 			}
 			int[] box = region.boxWorld;
@@ -1089,6 +1100,10 @@ double x, double y, double z, float eighths) {
 		for (WaterRegion r : List.copyOf(this.regions)) {
 			if (r.material.isFireGas() && r.ocean == null) {
 				this.regions.remove(r);
+				this.latestFills.remove(r);
+				if (this.crystalRenderer != null) {
+					this.crystalRenderer.remove(r);
+				}
 				r.close();
 			}
 		}
@@ -1178,6 +1193,9 @@ double x, double y, double z, float eighths) {
 			r.close();
 		}
 		this.regions.clear();
+		if (this.crystalRenderer != null) {
+			this.crystalRenderer.clear();
+		}
 		this.waterEchoes.clear();
 		this.sandEchoes.clear();
 		this.lavaEchoes.clear();
@@ -2307,6 +2325,9 @@ double x, double y, double z, float eighths) {
 		this.followLevel(mc.level);
 		if (WaterReplay.get().holdingWater()) {
 			this.lastFrameNanos = 0L;
+			if (Vk.tryDevice() != null && Vk.hasDeferred()) {
+				Vk.endFrame();
+			}
 			return;
 		}
 		if (this.regions.isEmpty() && this.background.isEmpty() && !OceanMode.active() && !RealisticGrass.get().wanted()
@@ -2317,6 +2338,9 @@ double x, double y, double z, float eighths) {
 			this.blasts.clear();
 			this.oceanBlasts.clear();
 			this.oceanBlastsTaken.clear();
+			if (Vk.tryDevice() != null && Vk.hasDeferred()) {
+				Vk.endFrame();
+			}
 			return;
 		}
 		try {
@@ -2326,6 +2350,8 @@ double x, double y, double z, float eighths) {
 			Vk.endRecording();
 			me.skaffy.client.vk.GpuTimer.abort();
 			me.skaffy.client.vk.SplitSubmit.abandon();
+			Vk.reclaimUnusedDeferred();
+			Vk.endFrame();
 			if (this.outOfMemoryFrames++ == 0) {
 				RealisticWater.LOGGER.warn("Realistic Water: a frame ran out of GPU memory and was skipped ({}); retrying", e.getMessage());
 			}
@@ -2607,6 +2633,7 @@ double x, double y, double z, float eighths) {
 		List<WaterRegion> all = new ArrayList<>(this.regions);
 		all.addAll(this.background);
 		for (WaterRegion r : all) {
+			r.cancelAbsorbs();
 			WaterRegion.Fill fill = r.readBack();
 			this.sendPortalTransit(r);
 			if (r.background == null) {
@@ -2765,13 +2792,31 @@ double x, double y, double z, float eighths) {
 		long depthView = target.depthView();
 		if (target.layer()) {
 			if (this.layerDepth == null || this.layerDepth.width != width || this.layerDepth.height != height) {
+				VkTex freshDepth = new VkTex(VkTex.D32, width, height, VkTex.COPY_DST | VkTex.COPY_SRC | VkTex.DEPTH | VkTex.SAMPLED);
 				if (this.layerDepth != null) {
 					Vk.destroyLater(this.layerDepth);
 				}
-				this.layerDepth = new VkTex(VkTex.D32, width, height, VkTex.COPY_DST | VkTex.COPY_SRC | VkTex.DEPTH | VkTex.SAMPLED);
+				this.layerDepth = freshDepth;
 			}
 			depthImage = this.layerDepth.image;
 			depthView = this.layerDepth.view;
+		}
+
+		List<WaterRegion> planned = new ArrayList<>(active.size());
+		for (WaterRegion r : active) {
+			BackgroundWorld bg = r.background;
+			ClientLevel lvl = bg != null ? bg.level : level;
+			boolean hasGrid = r.planWindow(lvl, this.solidsFor(r), r.boxWorld);
+			String memoryWarning = r.takeMemoryWarning();
+			if (memoryWarning != null && mc.player != null) {
+				mc.player.sendSystemMessage(Component.literal(memoryWarning));
+			}
+			if (!hasGrid) {
+				merged.removeAll(r.cancelAbsorbs());
+				continue;
+			}
+			r.updateLight(lvl);
+			planned.add(r);
 		}
 
 		boolean splitSim = WaterReplay.get().driving() || LiveProfile.perShader();
@@ -2794,11 +2839,13 @@ double x, double y, double z, float eighths) {
 		}
 		Vector3f sunWorld = sunWorld(levelState.skyRenderState);
 		this.causticsThisFrame = !WaterSettings.ultraFlowLook && WaterSettings.ultraCaustics && WaterSettings.ultraCausticStrength > 0.0F && sunWorld.y >= 0.2F
-			&& active.stream().anyMatch(r -> r.ultra && r.background == null);
+			&& planned.stream().anyMatch(r -> r.ultra && r.background == null);
 		if (this.causticsThisFrame) {
-			if (this.causticMap == null) {
-				this.causticMap = VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
-				this.causticSmooth = VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
+			if (this.causticMap == null || this.causticSmooth == null) {
+				VkBuf freshMap = this.causticMap != null ? this.causticMap : VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
+				VkBuf freshSmooth = this.causticSmooth != null ? this.causticSmooth : VkBuf.device((long) CAUSTIC_SIZE * CAUSTIC_SIZE * 8L, 0);
+				this.causticMap = freshMap;
+				this.causticSmooth = freshSmooth;
 				this.causticsWereOn = false;
 			}
 			this.causticMap.fill(simCb, 0);
@@ -2818,24 +2865,15 @@ double x, double y, double z, float eighths) {
 		List<WaterRenderer.Body> leafBodies = new ArrayList<>();
 		List<WaterRenderer.Body> steamBodies = new ArrayList<>();
 		boolean windy = level.isRaining() && WaterSettings.leafWindStrength > 0.0F && WaterSettings.leafWindLift > 0.0F;
-		List<Runnable> recordings = new ArrayList<>(active.size());
+		List<Runnable> recordings = new ArrayList<>(planned.size());
 		boolean castShadows = ShadowCasters.wanted();
 		boolean packDraw = PackMaterials.active();
 		RainSystem.Kicks kicks = this.rain != null && WaterSettings.realisticRain && WaterSettings.rainKick > 0.0F ? this.rain.kicks() : null;
 		List<WaterRenderer.Body> packBodies = new ArrayList<>();
-		for (int i = 0; i < active.size(); i++) {
-			WaterRegion r = active.get(i);
+		for (int i = 0; i < planned.size(); i++) {
+			WaterRegion r = planned.get(i);
 			BackgroundWorld bg = r.background;
 			ClientLevel lvl = bg != null ? bg.level : level;
-			boolean hasGrid = r.planWindow(lvl, this.solidsFor(r), r.boxWorld);
-			String memoryWarning = r.takeMemoryWarning();
-			if (memoryWarning != null && mc.player != null) {
-				mc.player.sendSystemMessage(Component.literal(memoryWarning));
-			}
-			if (!hasGrid) {
-				continue;
-			}
-			r.updateLight(lvl);
 			boolean sand = r.material.isGranular();
 			List<float[]> regionBlasts = bg != null ? List.of() : this.blastsFor(r);
 			if (bg == null && (entityNear(level, r) || !regionBlasts.isEmpty() || (windy && r.material.isLeaves()) || this.paddleNear(level, r)
@@ -2850,7 +2888,7 @@ double x, double y, double z, float eighths) {
 			}
 			int regionSteps = r.dormant(!this.sourcesFor(r).isEmpty()) ? 0 : sand ? sandSteps : leaves ? leafSteps : gas ? steamSteps : steps;
 			r.trackCalm(frameDt, regionSteps);
-			int interval = nearMixPartner(r, active) ? MIX_INTERVAL : syncInterval();
+			int interval = nearMixPartner(r, planned) ? MIX_INTERVAL : syncInterval();
 			if (readFill && r.material.syncs() && r.ocean == null && r.initialized() && (this.frameCounter + r.id) % interval == 0) {
 				r.fillRequested = true;
 			}
@@ -2874,6 +2912,7 @@ double x, double y, double z, float eighths) {
 			}
 			int slot = Vk.ringSlot() * this.slotsPerFrame + FIXED_SLOTS + i;
 			if (r.sparse != null && !r.sparse.ready()) {
+				merged.removeAll(r.cancelAbsorbs());
 				r.reserveCapacity(simCb, this.sourcesFor(r).size());
 				this.writeGlobals(mc, lvl, r, slot, sand ? sandDt : leaves ? leafDt : gas ? steamDt : stepDt, width, height, List.of());
 				Desc warmUbo = Desc.ubo(this.uboRing, (long) slot * UBO_SLOT, UBO_SIZE);
@@ -3035,6 +3074,8 @@ double x, double y, double z, float eighths) {
 			if (!waterBodies.isEmpty() && IceCrystalRenderer.wanted()) {
 				this.crystalRenderer.record(cb, waterBodies, width, height, colorFormat, target.colorView(), depthView, lightmap);
 				Vk.barrier(cb);
+			} else {
+				this.crystalRenderer.clear();
 			}
 			if (jellyUbo != null) {
 				me.skaffy.client.jelly.JellyWorld.record(cb, jellyUbo, width, height, colorFormat, target.colorImage(), target.colorView(), depthImage,
@@ -3204,6 +3245,8 @@ double x, double y, double z, float eighths) {
 	public void beginLevel() {
 		this.lateSand.clear();
 		this.lateLeaves.clear();
+		this.lateSteam.clear();
+		this.lateGrassWater.clear();
 		this.lateGrassUbo = null;
 		this.lateSnowUbo = null;
 		this.lateTreeUbo = null;
@@ -3294,11 +3337,19 @@ double x, double y, double z, float eighths) {
 		for (WaterRegion r : merged) {
 			this.regions.remove(r);
 			this.background.remove(r);
+			this.latestFills.remove(r);
+			if (this.crystalRenderer != null) {
+				this.crystalRenderer.remove(r);
+			}
 			r.close();
 		}
 		for (WaterRegion r : drained) {
 			this.regions.remove(r);
 			this.background.remove(r);
+			this.latestFills.remove(r);
+			if (this.crystalRenderer != null) {
+				this.crystalRenderer.remove(r);
+			}
 			if (r.background != null) {
 				if (isHost()) {
 					this.syncBackground(r, null);
@@ -3895,11 +3946,13 @@ ByteBuffer b, int o, CameraRenderState camera, SkyRenderState sky, int width, in
 		if (this.uboRing != null && needed <= this.slotsPerFrame) {
 			return;
 		}
+		int nextSlots = this.uboRing != null ? Math.max(needed, this.slotsPerFrame * 2) : this.slotsPerFrame;
+		VkBuf freshUbo = VkBuf.upload((long) UBO_SLOT * nextSlots * Vk.FRAME_RING, VkBuf.UNIFORM);
 		if (this.uboRing != null) {
 			Vk.destroyLater(this.uboRing);
-			this.slotsPerFrame = Math.max(needed, this.slotsPerFrame * 2);
 		}
-		this.uboRing = VkBuf.upload((long) UBO_SLOT * this.slotsPerFrame * Vk.FRAME_RING, VkBuf.UNIFORM);
+		this.slotsPerFrame = nextSlots;
+		this.uboRing = freshUbo;
 		if (this.frameView == null) {
 			this.frameView = VkBuf.device(16, 0);
 		}

@@ -41,7 +41,7 @@ public final class SplitBuf implements AutoCloseable {
 			try {
 				return new SplitBuf(lo, VkBuf.device(16L, 0), WHOLE, count, elementBytes);
 			} catch (RuntimeException e) {
-				lo.close();
+				releasePartial(lo);
 				throw e;
 			}
 		}
@@ -53,8 +53,16 @@ public final class SplitBuf implements AutoCloseable {
 		try {
 			return new SplitBuf(lo, alloc.make((count - perPart) * elementBytes, 0), (int) perPart, count, elementBytes);
 		} catch (RuntimeException e) {
-			lo.close();
+			releasePartial(lo);
 			throw e;
+		}
+	}
+
+	private static void releasePartial(VkBuf buf) {
+		if (Vk.isRecording()) {
+			Vk.destroyLater(buf);
+		} else {
+			buf.close();
 		}
 	}
 
@@ -68,7 +76,7 @@ public final class SplitBuf implements AutoCloseable {
 			try {
 				return new SplitBuf(lo, VkBuf.device(16L, 0), WHOLE, count, elementBytes);
 			} catch (RuntimeException e) {
-				lo.close();
+				releasePartial(lo);
 				throw e;
 			}
 		}
@@ -76,7 +84,7 @@ public final class SplitBuf implements AutoCloseable {
 		try {
 			return new SplitBuf(lo, SparseBuf.create((count - perPart) * elementBytes, 0), (int) perPart, count, elementBytes);
 		} catch (RuntimeException e) {
-			lo.close();
+			releasePartial(lo);
 			throw e;
 		}
 	}

@@ -111,6 +111,7 @@ public final class VkTex implements AutoCloseable {
 	public void close() {
 		if (!this.closed) {
 			this.closed = true;
+			Vk.forget(this);
 			VK10.vkDestroyImageView(Vk.vk(), this.view, null);
 			Vma.vmaDestroyImage(Vk.vma(), this.image, this.allocation);
 		}

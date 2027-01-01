@@ -138,26 +138,53 @@ final class OctreeSolver implements AutoCloseable {
 			return;
 		}
 		long cap = Math.max(cells + cells / 4, 4096L);
+		long mgCap = cap / 4 + 1024L;
+		VkBuf[] fresh = new VkBuf[13];
+		try {
+			fresh[0] = VkBuf.device((cap / 4 + 16L) * 4L, 0);
+			fresh[1] = VkBuf.device((cap / 4 + 16L) * 4L, 0);
+			fresh[2] = VkBuf.device(mgCap * 4L, 0);
+			fresh[3] = VkBuf.device(mgCap * 4L, 0);
+			fresh[4] = VkBuf.device(mgCap * 4L, 0);
+			fresh[5] = VkBuf.device(cap * 4L, 0);
+			fresh[6] = VkBuf.device(cap * 4L, 0);
+			fresh[7] = VkBuf.device(cap * 4L, 0);
+			fresh[8] = VkBuf.device(cap * 4L, 0);
+			fresh[9] = VkBuf.device(cap * 4L, 0);
+			fresh[10] = VkBuf.device(cap * 4L, 0);
+			fresh[11] = VkBuf.device((16L + cap) * 4L, VkBuf.INDIRECT);
+			fresh[12] = VkBuf.device(ComputeProgram.launched(ComputeProgram.groups(cap, 256)) * 4L + 16L, 0);
+		} catch (RuntimeException | Error e) {
+			for (VkBuf b : fresh) {
+				if (b != null) {
+					if (Vk.isRecording()) {
+						Vk.destroyLater(b);
+					} else {
+						b.close();
+					}
+				}
+			}
+			throw e;
+		}
 		for (VkBuf b : new VkBuf[]{this.ok, this.x, this.r, this.z, this.p, this.q, this.list, this.partials, this.mgType, this.mgB, this.mgX,
 			this.bins, this.ords}) {
 			if (b != null) {
 				Vk.destroyLater(b);
 			}
 		}
-		this.bins = VkBuf.device((cap / 4 + 16L) * 4L, 0);
-		this.ords = VkBuf.device((cap / 4 + 16L) * 4L, 0);
-		long mgCap = cap / 4 + 1024L;
-		this.mgType = VkBuf.device(mgCap * 4L, 0);
-		this.mgB = VkBuf.device(mgCap * 4L, 0);
-		this.mgX = VkBuf.device(mgCap * 4L, 0);
-		this.ok = VkBuf.device(cap * 4L, 0);
-		this.x = VkBuf.device(cap * 4L, 0);
-		this.r = VkBuf.device(cap * 4L, 0);
-		this.z = VkBuf.device(cap * 4L, 0);
-		this.p = VkBuf.device(cap * 4L, 0);
-		this.q = VkBuf.device(cap * 4L, 0);
-		this.list = VkBuf.device((16L + cap) * 4L, VkBuf.INDIRECT);
-		this.partials = VkBuf.device(ComputeProgram.launched(ComputeProgram.groups(cap, 256)) * 4L + 16L, 0);
+		this.bins = fresh[0];
+		this.ords = fresh[1];
+		this.mgType = fresh[2];
+		this.mgB = fresh[3];
+		this.mgX = fresh[4];
+		this.ok = fresh[5];
+		this.x = fresh[6];
+		this.r = fresh[7];
+		this.z = fresh[8];
+		this.p = fresh[9];
+		this.q = fresh[10];
+		this.list = fresh[11];
+		this.partials = fresh[12];
 		this.capacity = cap;
 	}
 

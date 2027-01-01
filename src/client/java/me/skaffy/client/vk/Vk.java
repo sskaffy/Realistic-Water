@@ -33,7 +33,7 @@ public final class Vk {
 	private static final ArrayDeque<Deferred> deferred = new ArrayDeque<>();
 	private static long frame;
 
-	private record Deferred(long frame, AutoCloseable resource) {
+	private record Deferred(long releaseFrame, long queuedFrame, boolean inRecording, AutoCloseable resource) {
 	}
 
 	private Vk() {
@@ -512,6 +512,27 @@ public final class Vk {
 		pendingZero.remove(buf);
 	}
 
+	static void forget(VkTex tex) {
+		pendingTransitions.remove(tex);
+	}
+
+	public static boolean isRecording() {
+		return recording != null;
+	}
+
+	public static boolean hasDeferred() {
+		return !deferred.isEmpty();
+	}
+
+	public static boolean hasReclaimableDeferred() {
+		for (Deferred d : deferred) {
+			if (d.queuedFrame < frame || !d.inRecording) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	public static void beginRecording(VkCommandBuffer cb) {
 		recording = cb;
 		flushPending(cb);
@@ -559,12 +580,12 @@ public final class Vk {
 		if (resource instanceof VkBuf b) {
 			VkBuf.markPending(b);
 		}
-		deferred.add(new Deferred(frame + FRAME_RING + 1, resource));
+		deferred.add(new Deferred(frame + FRAME_RING + 1, frame, recording != null, resource));
 	}
 
 	public static void endFrame() {
 		frame++;
-		while (!deferred.isEmpty() && deferred.peek().frame <= frame) {
+		while (!deferred.isEmpty() && deferred.peek().releaseFrame <= frame) {
 			closeQuietly(deferred.poll().resource);
 		}
 	}
@@ -574,6 +595,22 @@ public final class Vk {
 			int r = VK10.vkDeviceWaitIdle(device.vkDevice());
 			if (r == VK10.VK_ERROR_DEVICE_LOST) {
 				throw deviceLost("vkDeviceWaitIdle");
+			}
+		}
+	}
+
+	public static void reclaimUnusedDeferred() {
+		if (!hasReclaimableDeferred()) {
+			return;
+		}
+		SplitSubmit.sendPending();
+		waitIdle();
+		java.util.Iterator<Deferred> it = deferred.iterator();
+		while (it.hasNext()) {
+			Deferred d = it.next();
+			if (d.queuedFrame < frame || !d.inRecording) {
+				it.remove();
+				closeQuietly(d.resource);
 			}
 		}
 	}
